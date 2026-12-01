@@ -18,7 +18,10 @@ import {
   Undo2,
   Redo2,
   Inbox,
-  AlertCircle
+  AlertCircle,
+  GripVertical,
+  ArrowUp,
+  ArrowDown
 } from 'lucide-react';
 import { DEFAULT_SECTIONS } from '../defaultSections';
 import { downloadExcelTemplate, parseQuestionsFile } from '../excelTemplateHelper';
@@ -50,6 +53,16 @@ const EditQuestionsModal = ({
   // Notificación Toast flotante
   const [toastMessage, setToastMessage] = useState(null);
   const toastTimerRef = useRef(null);
+
+  // Estados de Drag & Drop para reordenar bloques (áreas) y preguntas
+  const [draggedArea, setDraggedArea] = useState(null);
+  const [dragOverArea, setDragOverArea] = useState(null);
+  const [dragOverAreaPos, setDragOverAreaPos] = useState('before'); // 'before' | 'after'
+
+  const [dragReadyQuestionId, setDragReadyQuestionId] = useState(null);
+  const [draggedQuestionId, setDraggedQuestionId] = useState(null);
+  const [dragOverQuestionId, setDragOverQuestionId] = useState(null);
+  const [dragOverQuestionPos, setDragOverQuestionPos] = useState('before'); // 'before' | 'after'
 
   // Referencia para controlar el guardado de snapshots durante la escritura
   const updateTimeoutRef = useRef(null);
@@ -103,6 +116,11 @@ const EditQuestionsModal = ({
       setHistoryStack([]);
       setFutureStack([]);
       setToastMessage(null);
+      setDraggedArea(null);
+      setDragOverArea(null);
+      setDraggedQuestionId(null);
+      setDragOverQuestionId(null);
+      setDragReadyQuestionId(null);
 
       const areas = Object.keys(clonedSections);
       if (areas.length > 0 && (!selectedArea || selectedArea === '__trash__' || !clonedSections[selectedArea])) {
@@ -208,6 +226,94 @@ const EditQuestionsModal = ({
   if (!isOpen) return null;
 
   const handleAreaChange = (area) => setSelectedArea(area);
+
+  // Reconstruye el objeto de secciones respetando un arreglo ordenado de llaves
+  const rebuildSectionsWithOrder = (sourceSections, orderedKeys) => {
+    const next = {};
+    orderedKeys.forEach((key) => {
+      if (Object.prototype.hasOwnProperty.call(sourceSections, key)) {
+        next[key] = sourceSections[key];
+      }
+    });
+    return next;
+  };
+
+  // Reordenar bloques (áreas) mediante arrastrar y soltar
+  const reorderAreas = (sourceArea, targetArea, position = 'before') => {
+    if (!sourceArea || !targetArea || sourceArea === targetArea) return;
+    const keys = Object.keys(sections);
+    const fromIdx = keys.indexOf(sourceArea);
+    if (fromIdx === -1) return;
+
+    const withoutSource = keys.filter((k) => k !== sourceArea);
+    const targetIdx = withoutSource.indexOf(targetArea);
+    if (targetIdx === -1) return;
+
+    const insertIdx = position === 'after' ? targetIdx + 1 : targetIdx;
+    withoutSource.splice(insertIdx, 0, sourceArea);
+
+    // Evitar snapshot innecesario si el orden no cambió
+    if (withoutSource.every((k, i) => k === keys[i])) return;
+
+    saveSnapshot();
+    setSections(rebuildSectionsWithOrder(sections, withoutSource));
+  };
+
+  // Mover un bloque una posición arriba (-1) o abajo (+1)
+  const moveAreaByStep = (area, direction) => {
+    const keys = Object.keys(sections);
+    const idx = keys.indexOf(area);
+    const targetIdx = idx + direction;
+    if (idx === -1 || targetIdx < 0 || targetIdx >= keys.length) return;
+
+    const nextKeys = [...keys];
+    const [moved] = nextKeys.splice(idx, 1);
+    nextKeys.splice(targetIdx, 0, moved);
+
+    saveSnapshot();
+    setSections(rebuildSectionsWithOrder(sections, nextKeys));
+  };
+
+  // Reordenar preguntas dentro de un mismo bloque mediante arrastrar y soltar
+  const reorderQuestions = (area, sourceId, targetId, position = 'before') => {
+    if (!area || sourceId === null || targetId === null || sourceId === targetId) return;
+    const list = sections[area] || [];
+    const fromIdx = list.findIndex((q) => q.id === sourceId);
+    if (fromIdx === -1) return;
+
+    const movedItem = list[fromIdx];
+    const withoutSource = list.filter((q) => q.id !== sourceId);
+    const targetIdx = withoutSource.findIndex((q) => q.id === targetId);
+    if (targetIdx === -1) return;
+
+    const insertIdx = position === 'after' ? targetIdx + 1 : targetIdx;
+    withoutSource.splice(insertIdx, 0, movedItem);
+
+    if (withoutSource.every((q, i) => q.id === list[i].id)) return;
+
+    saveSnapshot();
+    setSections((prev) => ({
+      ...prev,
+      [area]: withoutSource
+    }));
+  };
+
+  // Mover una pregunta una posición arriba (-1) o abajo (+1) dentro de su bloque
+  const moveQuestionByStep = (area, index, direction) => {
+    const list = sections[area] || [];
+    const targetIdx = index + direction;
+    if (index < 0 || targetIdx < 0 || targetIdx >= list.length) return;
+
+    const nextList = [...list];
+    const [moved] = nextList.splice(index, 1);
+    nextList.splice(targetIdx, 0, moved);
+
+    saveSnapshot();
+    setSections((prev) => ({
+      ...prev,
+      [area]: nextList
+    }));
+  };
 
   // Actualizar campo de pregunta con snapshot de escritura
   const updateQuestion = (area, questionId, field, value) => {
@@ -479,6 +585,7 @@ const EditQuestionsModal = ({
     try {
       const exportPayload = {
         sections,
+        sectionOrder: Object.keys(sections),
         deletedQuestions,
         exportedAt: new Date().toISOString()
       };
@@ -509,13 +616,19 @@ const EditQuestionsModal = ({
       
       saveSnapshot();
 
-      // Si el JSON incluía deletedQuestions exportadas
+      // Si el JSON incluía deletedQuestions o sectionOrder exportados
       if (parsed.sections && typeof parsed.sections === 'object') {
-        setSections(parsed.sections);
+        const importedSecs = Array.isArray(parsed.sectionOrder) && parsed.sectionOrder.length > 0
+          ? rebuildSectionsWithOrder(parsed.sections, [
+              ...parsed.sectionOrder.filter(k => parsed.sections[k]),
+              ...Object.keys(parsed.sections).filter(k => !parsed.sectionOrder.includes(k))
+            ])
+          : parsed.sections;
+        setSections(importedSecs);
         if (Array.isArray(parsed.deletedQuestions)) {
           setDeletedQuestions(parsed.deletedQuestions);
         }
-        const areas = Object.keys(parsed.sections);
+        const areas = Object.keys(importedSecs);
         setSelectedArea(areas[0] || '');
       } else {
         setSections(parsed);
@@ -543,9 +656,12 @@ const EditQuestionsModal = ({
   };
 
   const handleSave = () => {
-    onSave(sections, deletedQuestions);
+    onSave(sections, deletedQuestions, Object.keys(sections));
     onClose();
   };
+
+  const areaKeys = Object.keys(sections);
+  const selectedAreaIndex = selectedArea && selectedArea !== '__trash__' ? areaKeys.indexOf(selectedArea) : -1;
 
   const totalQuestionsActive = Object.values(sections).reduce((acc, list) => acc + (list?.length || 0), 0);
 
@@ -643,15 +759,22 @@ const EditQuestionsModal = ({
         {/* Body Principal */}
         <div className="flex flex-col md:flex-row flex-1 overflow-hidden">
           
-          {/* Barra Lateral: Áreas de Evaluación y Papelera */}
-          <div className="w-full md:w-80 border-b md:border-b-0 md:border-r border-slate-100 bg-slate-50/70 flex flex-col max-h-[220px] md:max-h-none shrink-0">
-            <div className="p-3.5 border-b border-slate-100 flex justify-between items-center text-xs font-bold uppercase tracking-wider text-slate-600">
-              <span>Áreas de Evaluación</span>
+          {/* Barra Lateral: Bloques / Áreas de Evaluación Movibles y Papelera */}
+          <div className="w-full md:w-80 border-b md:border-b-0 md:border-r border-slate-100 bg-slate-50/70 flex flex-col max-h-[260px] md:max-h-none shrink-0">
+            <div className="px-3.5 py-3 border-b border-slate-100 flex justify-between items-center gap-2">
+              <div className="min-w-0">
+                <span className="block text-xs font-bold uppercase tracking-wider text-slate-600">
+                  Bloques de Preguntas
+                </span>
+                <span className="block text-[10px] text-slate-400 font-medium mt-0.5">
+                  Arrastra o usa las flechas para reordenar
+                </span>
+              </div>
               <button 
                 type="button"
                 onClick={() => setIsAddingArea(!isAddingArea)}
-                className="p-1 text-blue-600 hover:bg-blue-50 rounded-md transition cursor-pointer"
-                title="Añadir nueva área"
+                className="p-1.5 text-blue-600 hover:bg-blue-50 rounded-lg transition cursor-pointer shrink-0"
+                title="Añadir nuevo bloque / área"
               >
                 <Plus size={16} />
               </button>
@@ -664,7 +787,8 @@ const EditQuestionsModal = ({
                     type="text"
                     value={newAreaName}
                     onChange={(e) => setNewAreaName(e.target.value)}
-                    placeholder="Nombre del área nueva..."
+                    onKeyDown={(e) => { if (e.key === 'Enter') addArea(); }}
+                    placeholder="Nombre del bloque nuevo..."
                     className="w-full text-xs p-2 bg-slate-50 border border-slate-200 rounded-lg focus:bg-white focus:border-blue-600 focus:outline-none mb-2"
                     autoFocus
                   />
@@ -687,34 +811,115 @@ const EditQuestionsModal = ({
                 </div>
               )}
  
-              {Object.keys(sections).map(area => {
+              {areaKeys.map((area, areaIdx) => {
                 const count = sections[area]?.length || 0;
                 const isSelected = selectedArea === area;
+                const isDragging = draggedArea === area;
+                const isDropTarget = dragOverArea === area && draggedArea && draggedArea !== area;
+                const isFirst = areaIdx === 0;
+                const isLast = areaIdx === areaKeys.length - 1;
+
                 return (
-                  <div 
+                  <div
                     key={area}
-                    className={`group flex items-center justify-between p-2.5 rounded-xl cursor-pointer transition-colors ${
-                      isSelected 
-                        ? 'bg-white text-blue-700 font-semibold shadow-xs border border-slate-100' 
-                        : 'text-slate-600 hover:bg-slate-100/80 hover:text-slate-900'
-                    }`}
+                    draggable
+                    onDragStart={(e) => {
+                      setDraggedArea(area);
+                      e.dataTransfer.effectAllowed = 'move';
+                      e.dataTransfer.setData('text/plain', area);
+                    }}
+                    onDragOver={(e) => {
+                      if (!draggedArea || draggedArea === area) return;
+                      e.preventDefault();
+                      e.dataTransfer.dropEffect = 'move';
+                      const rect = e.currentTarget.getBoundingClientRect();
+                      const pos = e.clientY < rect.top + rect.height / 2 ? 'before' : 'after';
+                      if (dragOverArea !== area) setDragOverArea(area);
+                      if (dragOverAreaPos !== pos) setDragOverAreaPos(pos);
+                    }}
+                    onDragLeave={(e) => {
+                      if (!e.currentTarget.contains(e.relatedTarget) && dragOverArea === area) {
+                        setDragOverArea(null);
+                      }
+                    }}
+                    onDrop={(e) => {
+                      e.preventDefault();
+                      if (draggedArea && draggedArea !== area) {
+                        reorderAreas(draggedArea, area, dragOverAreaPos);
+                      }
+                      setDraggedArea(null);
+                      setDragOverArea(null);
+                    }}
+                    onDragEnd={() => {
+                      setDraggedArea(null);
+                      setDragOverArea(null);
+                    }}
                     onClick={() => handleAreaChange(area)}
+                    className={`relative group flex items-center justify-between px-2 py-2 rounded-xl cursor-pointer transition-all select-none ${
+                      isSelected
+                        ? 'bg-white text-blue-700 font-semibold shadow-xs border border-blue-200/80'
+                        : 'text-slate-600 hover:bg-slate-100/80 hover:text-slate-900 border border-transparent'
+                    } ${isDragging ? 'opacity-40 scale-[0.98] border-dashed border-blue-300 bg-blue-50/40' : ''}`}
                   >
-                    <div className="flex items-center gap-2 min-w-0 pr-2">
-                      <span className={`w-2 h-2 rounded-full shrink-0 ${isSelected ? 'bg-blue-600' : 'bg-slate-300'}`} />
-                      <span className="truncate text-xs font-medium">{area}</span>
+                    {/* Indicador visual de inserción superior/inferior durante drag & drop */}
+                    {isDropTarget && dragOverAreaPos === 'before' && (
+                      <div className="absolute -top-1 left-2 right-2 h-0.5 bg-blue-600 rounded-full pointer-events-none z-10">
+                        <span className="absolute -left-1 -top-1 w-2 h-2 rounded-full bg-blue-600" />
+                      </div>
+                    )}
+                    {isDropTarget && dragOverAreaPos === 'after' && (
+                      <div className="absolute -bottom-1 left-2 right-2 h-0.5 bg-blue-600 rounded-full pointer-events-none z-10">
+                        <span className="absolute -left-1 -top-1 w-2 h-2 rounded-full bg-blue-600" />
+                      </div>
+                    )}
+
+                    <div className="flex items-center gap-1.5 min-w-0 pr-1">
+                      <span
+                        className="text-slate-300 group-hover:text-slate-500 cursor-grab active:cursor-grabbing shrink-0 p-0.5 -ml-0.5 rounded hover:bg-slate-100 transition-colors"
+                        title="Arrastrar para mover bloque"
+                      >
+                        <GripVertical size={13} />
+                      </span>
+                      <span className={`text-[10px] font-bold font-mono shrink-0 w-4 text-center ${isSelected ? 'text-blue-600' : 'text-slate-400'}`}>
+                        {areaIdx + 1}
+                      </span>
+                      <span className="truncate text-xs font-medium" title={area}>{area}</span>
                     </div>
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-slate-100 text-slate-500 font-semibold">
+
+                    <div className="flex items-center gap-0.5 shrink-0">
+                      {/* Controles rápidos subir/bajar bloque */}
+                      <div className={`flex items-center transition-opacity ${isSelected ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'}`}>
+                        <button
+                          type="button"
+                          disabled={isFirst}
+                          onClick={(e) => { e.stopPropagation(); moveAreaByStep(area, -1); }}
+                          className="p-0.5 text-slate-400 hover:text-blue-600 hover:bg-blue-50 rounded transition-colors cursor-pointer disabled:opacity-25 disabled:pointer-events-none"
+                          title="Subir bloque"
+                          aria-label={`Subir bloque ${area}`}
+                        >
+                          <ArrowUp size={12} />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isLast}
+                          onClick={(e) => { e.stopPropagation(); moveAreaByStep(area, 1); }}
+                          className="p-0.5 text-slate-400 hover:text-blue-600 hover:bg-blue-50 rounded transition-colors cursor-pointer disabled:opacity-25 disabled:pointer-events-none"
+                          title="Bajar bloque"
+                          aria-label={`Bajar bloque ${area}`}
+                        >
+                          <ArrowDown size={12} />
+                        </button>
+                      </div>
+                      <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-slate-100 text-slate-500 font-semibold ml-0.5">
                         {count}
                       </span>
                       <button 
                         type="button"
                         onClick={(e) => { e.stopPropagation(); removeArea(area); }}
                         className="p-1 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded-md opacity-0 group-hover:opacity-100 transition-opacity cursor-pointer"
-                        title="Eliminar área"
+                        title="Eliminar bloque"
                       >
-                        <Trash2 size={13} />
+                        <Trash2 size={12} />
                       </button>
                     </div>
                   </div>
@@ -846,21 +1051,52 @@ const EditQuestionsModal = ({
               /* VISTA DE PREGUNTAS ACTIVAS DEL ÁREA */
               /* ========================================== */
               <>
-                <div className="p-4 border-b border-slate-100 bg-white flex justify-between items-center shrink-0">
-                  <div className="flex items-center gap-2">
-                    <h3 className="font-bold text-slate-900 text-sm">{selectedArea}</h3>
-                    <span className="text-xs text-slate-400">
+                <div className="p-4 border-b border-slate-100 bg-white flex flex-wrap justify-between items-center gap-3 shrink-0">
+                  <div className="flex items-center gap-2 min-w-0">
+                    {selectedAreaIndex >= 0 && (
+                      <span className="text-[11px] font-bold px-2 py-0.5 rounded-md bg-blue-50 text-blue-700 border border-blue-100 shrink-0">
+                        Bloque {selectedAreaIndex + 1} de {areaKeys.length}
+                      </span>
+                    )}
+                    <h3 className="font-bold text-slate-900 text-sm truncate">{selectedArea}</h3>
+                    <span className="text-xs text-slate-400 shrink-0">
                       ({sections[selectedArea]?.length || 0} {sections[selectedArea]?.length === 1 ? 'control' : 'controles'})
                     </span>
                   </div>
-                  <button 
-                    type="button"
-                    onClick={() => addQuestion(selectedArea)}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold rounded-lg shadow-2xs transition-colors cursor-pointer"
-                  >
-                    <Plus size={15} />
-                    <span>Añadir Pregunta</span>
-                  </button>
+                  <div className="flex items-center gap-2">
+                    {selectedAreaIndex >= 0 && areaKeys.length > 1 && (
+                      <div className="inline-flex items-center border border-slate-200 rounded-lg p-0.5 bg-slate-50 shadow-2xs">
+                        <button
+                          type="button"
+                          disabled={selectedAreaIndex === 0}
+                          onClick={() => moveAreaByStep(selectedArea, -1)}
+                          className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-slate-600 hover:text-blue-600 hover:bg-white rounded-md transition cursor-pointer disabled:opacity-30 disabled:pointer-events-none"
+                          title="Mover este bloque hacia arriba"
+                        >
+                          <ArrowUp size={13} />
+                          <span className="hidden sm:inline">Subir bloque</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={selectedAreaIndex === areaKeys.length - 1}
+                          onClick={() => moveAreaByStep(selectedArea, 1)}
+                          className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-slate-600 hover:text-blue-600 hover:bg-white rounded-md transition cursor-pointer disabled:opacity-30 disabled:pointer-events-none"
+                          title="Mover este bloque hacia abajo"
+                        >
+                          <ArrowDown size={13} />
+                          <span className="hidden sm:inline">Bajar bloque</span>
+                        </button>
+                      </div>
+                    )}
+                    <button 
+                      type="button"
+                      onClick={() => addQuestion(selectedArea)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold rounded-lg shadow-2xs transition-colors cursor-pointer"
+                    >
+                      <Plus size={15} />
+                      <span>Añadir Pregunta</span>
+                    </button>
+                  </div>
                 </div>
                 
                 <div className="flex-1 overflow-y-auto p-4 md:p-6 space-y-4">
@@ -882,10 +1118,80 @@ const EditQuestionsModal = ({
                       </button>
                     </div>
                   ) : (
-                    sections[selectedArea].map((q, index) => (
-                      <div key={q.id} className="bg-white border border-slate-200/80 rounded-2xl p-4 md:p-5 relative group hover:border-blue-200 hover:shadow-xs transition-all space-y-3.5">
-                        <div className="flex items-center justify-between">
+                    sections[selectedArea].map((q, index) => {
+                      const totalInArea = sections[selectedArea].length;
+                      const isQDragging = draggedQuestionId === q.id;
+                      const isQDropTarget = dragOverQuestionId === q.id && draggedQuestionId !== null && draggedQuestionId !== q.id;
+
+                      return (
+                      <div
+                        key={q.id}
+                        draggable={dragReadyQuestionId === q.id}
+                        onDragStart={(e) => {
+                          if (dragReadyQuestionId !== q.id) {
+                            e.preventDefault();
+                            return;
+                          }
+                          setDraggedQuestionId(q.id);
+                          e.dataTransfer.effectAllowed = 'move';
+                          e.dataTransfer.setData('text/plain', String(q.id));
+                        }}
+                        onDragOver={(e) => {
+                          if (draggedQuestionId === null || draggedQuestionId === q.id) return;
+                          e.preventDefault();
+                          e.dataTransfer.dropEffect = 'move';
+                          const rect = e.currentTarget.getBoundingClientRect();
+                          const pos = e.clientY < rect.top + rect.height / 2 ? 'before' : 'after';
+                          if (dragOverQuestionId !== q.id) setDragOverQuestionId(q.id);
+                          if (dragOverQuestionPos !== pos) setDragOverQuestionPos(pos);
+                        }}
+                        onDragLeave={(e) => {
+                          if (!e.currentTarget.contains(e.relatedTarget) && dragOverQuestionId === q.id) {
+                            setDragOverQuestionId(null);
+                          }
+                        }}
+                        onDrop={(e) => {
+                          e.preventDefault();
+                          if (draggedQuestionId !== null && draggedQuestionId !== q.id) {
+                            reorderQuestions(selectedArea, draggedQuestionId, q.id, dragOverQuestionPos);
+                          }
+                          setDraggedQuestionId(null);
+                          setDragOverQuestionId(null);
+                          setDragReadyQuestionId(null);
+                        }}
+                        onDragEnd={() => {
+                          setDraggedQuestionId(null);
+                          setDragOverQuestionId(null);
+                          setDragReadyQuestionId(null);
+                        }}
+                        className={`bg-white border border-slate-200/80 rounded-2xl p-4 md:p-5 relative group hover:border-blue-200 hover:shadow-xs transition-all space-y-3.5 ${
+                          isQDragging ? 'opacity-40 border-dashed border-blue-400 scale-[0.99]' : ''
+                        }`}
+                      >
+                        {isQDropTarget && dragOverQuestionPos === 'before' && (
+                          <div className="absolute -top-2 left-3 right-3 h-0.5 bg-blue-600 rounded-full pointer-events-none z-10">
+                            <span className="absolute -left-1 -top-1 w-2 h-2 rounded-full bg-blue-600" />
+                          </div>
+                        )}
+                        {isQDropTarget && dragOverQuestionPos === 'after' && (
+                          <div className="absolute -bottom-2 left-3 right-3 h-0.5 bg-blue-600 rounded-full pointer-events-none z-10">
+                            <span className="absolute -left-1 -top-1 w-2 h-2 rounded-full bg-blue-600" />
+                          </div>
+                        )}
+
+                        <div className="flex items-center justify-between gap-2">
                           <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              onMouseDown={() => setDragReadyQuestionId(q.id)}
+                              onMouseUp={() => setDragReadyQuestionId(null)}
+                              onMouseLeave={() => { if (draggedQuestionId === null) setDragReadyQuestionId(null); }}
+                              className="p-1 -ml-1 text-slate-300 hover:text-slate-600 hover:bg-slate-100 rounded-md cursor-grab active:cursor-grabbing transition-colors"
+                              title="Arrastrar para reordenar esta pregunta"
+                              aria-label="Arrastrar pregunta"
+                            >
+                              <GripVertical size={15} />
+                            </button>
                             <span className="bg-slate-100 text-slate-700 px-2 py-0.5 rounded text-xs font-bold font-mono">
                               #{q.id}
                             </span>
@@ -895,6 +1201,30 @@ const EditQuestionsModal = ({
                           </div>
 
                           <div className="flex items-center gap-1">
+                            {totalInArea > 1 && (
+                              <div className="flex items-center border border-slate-200/80 rounded-lg p-0.5 bg-slate-50/80 mr-1">
+                                <button
+                                  type="button"
+                                  disabled={index === 0}
+                                  onClick={() => moveQuestionByStep(selectedArea, index, -1)}
+                                  className="p-1 text-slate-500 hover:text-blue-600 hover:bg-white rounded transition cursor-pointer disabled:opacity-25 disabled:pointer-events-none"
+                                  title="Subir pregunta"
+                                  aria-label="Subir pregunta"
+                                >
+                                  <ArrowUp size={13} />
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={index === totalInArea - 1}
+                                  onClick={() => moveQuestionByStep(selectedArea, index, 1)}
+                                  className="p-1 text-slate-500 hover:text-blue-600 hover:bg-white rounded transition cursor-pointer disabled:opacity-25 disabled:pointer-events-none"
+                                  title="Bajar pregunta"
+                                  aria-label="Bajar pregunta"
+                                >
+                                  <ArrowDown size={13} />
+                                </button>
+                              </div>
+                            )}
                             <button
                               type="button"
                               onClick={() => rewriteQuestionWithAI(selectedArea, q)}
@@ -1038,7 +1368,8 @@ const EditQuestionsModal = ({
                           </div>
                         </div>
                       </div>
-                    ))
+                      );
+                    })
                   )}
                 </div>
               </>

@@ -72,23 +72,40 @@ const hashPassword = async (password) => {
     .join('');
 };
 
-const sortSections = (sections) => {
+const sortSections = (sections, customOrder = null) => {
   if (!sections) return {};
   const defaultKeys = Object.keys(DEFAULT_SECTIONS);
   const sectionsKeys = Object.keys(sections);
 
-  const sortedKeys = [...sectionsKeys].sort((a, b) => {
-    const idxA = defaultKeys.indexOf(a);
-    const idxB = defaultKeys.indexOf(b);
+  let sortedKeys;
+  if (Array.isArray(customOrder) && customOrder.length > 0) {
+    // Respetar estrictamente el orden personalizado guardado por el usuario
+    const validCustomKeys = customOrder.filter(k => sectionsKeys.includes(k));
+    const remainingKeys = sectionsKeys
+      .filter(k => !validCustomKeys.includes(k))
+      .sort((a, b) => {
+        const idxA = defaultKeys.indexOf(a);
+        const idxB = defaultKeys.indexOf(b);
+        if (idxA !== -1 && idxB !== -1) return idxA - idxB;
+        if (idxA !== -1) return -1;
+        if (idxB !== -1) return 1;
+        return a.localeCompare(b);
+      });
+    sortedKeys = [...validCustomKeys, ...remainingKeys];
+  } else {
+    sortedKeys = [...sectionsKeys].sort((a, b) => {
+      const idxA = defaultKeys.indexOf(a);
+      const idxB = defaultKeys.indexOf(b);
 
-    if (idxA !== -1 && idxB !== -1) {
-      return idxA - idxB;
-    }
-    if (idxA !== -1) return -1;
-    if (idxB !== -1) return 1;
+      if (idxA !== -1 && idxB !== -1) {
+        return idxA - idxB;
+      }
+      if (idxA !== -1) return -1;
+      if (idxB !== -1) return 1;
 
-    return a.localeCompare(b);
-  });
+      return a.localeCompare(b);
+    });
+  }
 
   const sortedObj = {};
   sortedKeys.forEach(k => {
@@ -198,6 +215,7 @@ const AuditForm = () => {
 
 
   const [customSections, setCustomSections] = useState(() => getDefaultSections());
+  const [sectionOrder, setSectionOrder] = useState(() => Object.keys(getDefaultSections()));
   const [deletedQuestions, setDeletedQuestions] = useState([]);
   // Sistema de Evaluaciones Paralelas y Fusión (Fork & Merge)
   const [evaluations, setEvaluations] = useState({});
@@ -399,6 +417,7 @@ const AuditForm = () => {
     recommendations,
     actor,
     customSections,
+    sectionOrder,
     deletedQuestions,
     evaluations,
     finalAudit
@@ -415,11 +434,12 @@ const AuditForm = () => {
       recommendations,
       actor,
       customSections,
+      sectionOrder,
       deletedQuestions,
       evaluations,
       finalAudit
     };
-  }, [currentAuditId, introData, responses, generalComments, positiveComments, negativeComments, recommendations, actor, customSections, deletedQuestions, evaluations, finalAudit]);
+  }, [currentAuditId, introData, responses, generalComments, positiveComments, negativeComments, recommendations, actor, customSections, sectionOrder, deletedQuestions, evaluations, finalAudit]);
 
   // Sistema de Diálogos Modales Personalizados (ByteWise Modal Dialogs)
   const [modalConfig, setModalConfig] = useState(null);
@@ -522,7 +542,9 @@ const AuditForm = () => {
     setPositiveComments('');
     setNegativeComments('');
     setRecommendations('');
-    setCustomSections(getDefaultSections());
+    const defSecs = getDefaultSections();
+    setCustomSections(defSecs);
+    setSectionOrder(Object.keys(defSecs));
     setDeletedQuestions([]);
     setEvaluations({});
     setFinalAudit({ status: 'draft', answers: {} });
@@ -622,7 +644,10 @@ const AuditForm = () => {
       }
     }
 
-    setCustomSections(sortSections(data.customSections || audit.customSections || getDefaultSections()));
+    const savedOrder = data.sectionOrder || audit.sectionOrder || null;
+    const orderedSections = sortSections(data.customSections || audit.customSections || getDefaultSections(), savedOrder);
+    setCustomSections(orderedSections);
+    setSectionOrder(Object.keys(orderedSections));
     setDeletedQuestions(data.deletedQuestions || audit.deletedQuestions || []);
     setGeneralComments(data.generalComments || audit.generalComments || '');
     setPositiveComments(data.positiveComments || audit.positiveComments || '');
@@ -1123,6 +1148,7 @@ const AuditForm = () => {
             "data.introData": introData,
             "data.actor": actor,
             "data.customSections": customSections,
+            "data.sectionOrder": sectionOrder && sectionOrder.length > 0 ? sectionOrder : Object.keys(customSections),
             "data.deletedQuestions": deletedQuestions || [],
             "data.generalComments": generalComments || '',
             "data.positiveComments": positiveComments || '',
@@ -1141,7 +1167,7 @@ const AuditForm = () => {
       if (timer) clearTimeout(timer);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [responses, introData, generalComments, positiveComments, negativeComments, recommendations, actor, customSections, deletedQuestions, currentAuditId, step, isReadOnly, activeEvaluationView, currentAuditorUid, currentAuditorName]);
+  }, [responses, introData, generalComments, positiveComments, negativeComments, recommendations, actor, customSections, sectionOrder, deletedQuestions, currentAuditId, step, isReadOnly, activeEvaluationView, currentAuditorUid, currentAuditorName]);
 
   // Sincronización en tiempo real con onSnapshot: Metadatos en Padre y Borrador de Colega en Subcolección
   useEffect(() => {
@@ -1180,7 +1206,11 @@ const AuditForm = () => {
           if (freshData.positiveComments !== undefined) setPositiveComments(freshData.positiveComments);
           if (freshData.negativeComments !== undefined) setNegativeComments(freshData.negativeComments);
           if (freshData.recommendations !== undefined) setRecommendations(freshData.recommendations);
-          if (freshData.customSections) setCustomSections(sortSections(freshData.customSections));
+          if (freshData.customSections) {
+            const ordered = sortSections(freshData.customSections, freshData.sectionOrder || remoteData.sectionOrder);
+            setCustomSections(ordered);
+            setSectionOrder(Object.keys(ordered));
+          }
         }
       }
     }, (error) => {
@@ -1821,6 +1851,9 @@ Aporta valor concreto, análisis certero y profesionalismo técnico.]`;
         recommendations: currentState.recommendations || recommendations,
         actor: currentState.actor || actor,
         customSections: currentState.customSections || customSections,
+        sectionOrder: (currentState.sectionOrder && currentState.sectionOrder.length > 0)
+          ? currentState.sectionOrder
+          : Object.keys(currentState.customSections || customSections || {}),
         deletedQuestions: currentState.deletedQuestions || deletedQuestions || [],
         evaluations: currentState.evaluations || evaluations || {},
         finalAudit: currentState.finalAudit || finalAudit || { status: 'draft', answers: {} },
@@ -2352,7 +2385,9 @@ Aporta valor concreto, análisis certero y profesionalismo técnico.]`;
               setCurrentAuditId(audit.id);
               setIntroData(audit.data.introData || {});
               setResponses(audit.data.responses || {});
-              setCustomSections(sortSections(audit.data.customSections || getDefaultSections()));
+              const guestOrdered = sortSections(audit.data.customSections || getDefaultSections(), audit.data.sectionOrder || audit.sectionOrder);
+              setCustomSections(guestOrdered);
+              setSectionOrder(Object.keys(guestOrdered));
               setDeletedQuestions(audit.data.deletedQuestions || []);
               setEvaluations(audit.data.evaluations || {});
               setFinalAudit(audit.data.finalAudit || { status: 'draft', answers: {} });
@@ -2400,7 +2435,9 @@ Aporta valor concreto, análisis certero y profesionalismo técnico.]`;
                       setCurrentAuditId(freshAudit.id);
                       setIntroData(freshAudit.data.introData || {});
                       setResponses(freshAudit.data.responses || {});
-                      setCustomSections(sortSections(freshAudit.data.customSections || getDefaultSections()));
+                      const freshOrdered = sortSections(freshAudit.data.customSections || getDefaultSections(), freshAudit.data.sectionOrder || freshAudit.sectionOrder);
+                      setCustomSections(freshOrdered);
+                      setSectionOrder(Object.keys(freshOrdered));
                       setDeletedQuestions(freshAudit.data?.deletedQuestions || []);
                       setEvaluations(freshAudit.data?.evaluations || {});
                       setFinalAudit(freshAudit.data?.finalAudit || { status: 'draft', answers: {} });
@@ -3964,6 +4001,7 @@ Aporta valor concreto, análisis certero y profesionalismo técnico.]`;
                             contrasenaHash: hashed
                           },
                           customSections: initialSecs,
+                          sectionOrder: Object.keys(initialSecs),
                           deletedQuestions: [],
                           evaluationCriteria: (creationMode === 'import' && importedCriteria) ? importedCriteria : evaluationCriteria,
                           auditConfig: (creationMode === 'import' && importedConfig) ? importedConfig : auditConfig,
@@ -4026,6 +4064,7 @@ Aporta valor concreto, análisis certero y profesionalismo técnico.]`;
                       setResponses(initialResponsesMap);
                       setGeneralComments('');
                       setCustomSections(initialSecs);
+                      setSectionOrder(Object.keys(initialSecs));
                       setExpandedSections({ 'Información General': true });
                       setActiveSection(creationMode === 'blank' ? 'Área Inicial' : (Object.keys(initialSecs)[0] || 'Información General'));
                       setActor(prev => ({ ...prev, contrasenaHash: hashed, contrasena: '' }));
@@ -5919,9 +5958,34 @@ Aporta valor concreto, análisis certero y profesionalismo técnico.]`;
         onClose={() => setShowEditModal(false)}
         initialSections={customSections}
         initialDeletedQuestions={deletedQuestions}
-        onSave={(newSections, newDeletedQuestions) => {
-          setCustomSections(newSections);
+        onSave={(newSections, newDeletedQuestions, newSectionOrder) => {
+          const orderedKeys = Array.isArray(newSectionOrder) && newSectionOrder.length > 0
+            ? newSectionOrder
+            : Object.keys(newSections || {});
+          const orderedSections = sortSections(newSections || {}, orderedKeys);
+          const finalOrder = Object.keys(orderedSections);
+          setCustomSections(orderedSections);
+          setSectionOrder(finalOrder);
           setDeletedQuestions(newDeletedQuestions || []);
+          // Persistir estructura y orden de bloques inmediatamente en Firestore
+          if (db && currentAuditId && !isReadOnly) {
+            updateDoc(doc(db, "auditorias", currentAuditId), {
+              lastModified: new Date().toISOString(),
+              "data.customSections": orderedSections,
+              "data.sectionOrder": finalOrder,
+              "data.deletedQuestions": newDeletedQuestions || []
+            }).catch(err => console.error("Error guardando orden de bloques en Firestore:", err));
+          }
+          // Mantener sección activa válida si fue eliminada
+          if (
+            activeSection &&
+            activeSection !== 'Información General' &&
+            activeSection !== 'Preliminar de la Empresa' &&
+            activeSection !== 'Reporte Final' &&
+            !orderedSections[activeSection]
+          ) {
+            setActiveSection(Object.keys(orderedSections)[0] || 'Información General');
+          }
         }}
       />
 
