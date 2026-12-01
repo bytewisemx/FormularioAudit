@@ -18,36 +18,61 @@ export const cleanText = (str) => {
 };
 
 /**
- * Comprueba si un objeto de auditor representa al usuario actualmente autenticado
+ * Determina si un UID es sintético/legacy en lugar de un UID real de Firebase Auth
+ */
+const isSyntheticUid = (uid) => {
+  if (!uid) return true;
+  const u = uid.toString().trim().toLowerCase();
+  return (
+    u === 'auditor_main' ||
+    u === 'auditor_creator' ||
+    u === 'auditor_1' ||
+    u === 'auditor_2' ||
+    u === 'colleague_uid' ||
+    u.startsWith('auditor_co_') ||
+    u.startsWith('auditor_') ||
+    u.includes('@') ||
+    u.includes('_')
+  );
+};
+
+/**
+ * Comprueba de forma ESTRICTA si un objeto de auditor representa la cuenta actualmente autenticada.
+ * Regla de aislamiento: Dos cuentas con distinto correo o distinto UID real de Firebase
+ * SIEMPRE son personas/versiones independientes, sin importar similitud de nombres.
  */
 export const isSameAuditor = (auditorObj, currentUid, currentEmail, currentName) => {
   if (!auditorObj) return false;
 
-  const aUid = (auditorObj.uid || '').toString().trim();
-  const aEmail = cleanText(auditorObj.email);
-  const aName = cleanText(auditorObj.name || auditorObj.auditorName);
+  const aUid = (auditorObj.uid || auditorObj.ownerUid || '').toString().trim();
+  const aEmail = cleanText(auditorObj.email || auditorObj.ownerEmail);
+  const aName = cleanText(auditorObj.name || auditorObj.auditorName || auditorObj.ownerName);
 
   const myUid = (currentUid || '').toString().trim();
   const myEmail = cleanText(currentEmail);
   const myName = cleanText(currentName);
 
-  // 1. Coincidencia estricta por UID
-  if (aUid && myUid && aUid === myUid) return true;
+  // 1. Si ambos tienen correo electrónico, el correo decide estrictamente la identidad de la cuenta
+  if (aEmail && myEmail) {
+    return aEmail === myEmail;
+  }
 
-  // 2. Coincidencia estricta por Email
-  if (aEmail && myEmail && aEmail === myEmail) return true;
-
-  // 3. Caso especial cuenta master Oscar Thomason
-  const isOscarMe = myEmail === 'thomason.mx@gmail.com' || myName.includes('oscar') || myName.includes('thomason');
-  const isOscarOther = aEmail === 'thomason.mx@gmail.com' || aName.includes('oscar') || aName.includes('thomason');
-  if (isOscarMe && isOscarOther) return true;
-
-  // 4. Coincidencia por Nombre
-  if (aName && myName) {
-    if (aName === myName) return true;
-    if (aName.length >= 4 && myName.length >= 4) {
-      if (aName.includes(myName) || myName.includes(aName)) return true;
+  // 2. Coincidencia exacta por UID
+  if (aUid && myUid) {
+    if (aUid === myUid) return true;
+    // Si ambos son UIDs reales de Firebase distintos, son cuentas distintas
+    if (!isSyntheticUid(aUid) && !isSyntheticUid(myUid)) {
+      return false;
     }
+  }
+
+  // 3. Si uno tiene email y el otro tiene UID igual al email
+  if (aUid && myEmail && cleanText(aUid) === myEmail) return true;
+  if (aEmail && myUid && aEmail === cleanText(myUid)) return true;
+
+  // 4. Solo para registros legacy sin email ni UID real de Firebase: coincidencia EXACTA de nombre completo
+  if (!aEmail && isSyntheticUid(aUid) && aName && myName) {
+    if (aName === myName) return true;
   }
 
   return false;
@@ -273,24 +298,36 @@ export const getColleagueFromAudit = (audit, currentUid, currentEmail, currentNa
 };
 
 /**
- * Obtiene el borrador propio del usuario actual en la auditoría
+ * Obtiene el borrador propio del usuario actual en la auditoría.
+ * NUNCA retorna el borrador de otro auditor si la cuenta actual aún no tiene uno.
  */
 export const getMyDraftFromAudit = (audit, currentUid, currentEmail, currentName) => {
-  if (!audit) return { answers: {}, progress: 0 };
+  if (!audit) return { uid: currentUid, answers: {}, progress: 0, exists: false };
   const norm = normalizeAudit(audit);
-  if (!norm) return { answers: {}, progress: 0 };
+  if (!norm) return { uid: currentUid, answers: {}, progress: 0, exists: false };
 
   const auditors = norm.auditors || [];
-  const myAuditor = auditors.find(aud => isSameAuditor(aud, currentUid, currentEmail, currentName)) || auditors[0];
+  const myAuditor = auditors.find(aud => isSameAuditor(aud, currentUid, currentEmail, currentName));
+
+  if (!myAuditor && !norm.drafts?.[currentUid]) {
+    return {
+      uid: currentUid,
+      answers: {},
+      progress: 0,
+      updatedAt: null,
+      exists: false
+    };
+  }
 
   const uid = myAuditor?.uid || currentUid;
-  const myDraft = norm.drafts?.[uid] || norm.drafts?.[currentUid] || {};
+  const myDraft = norm.drafts?.[currentUid] || norm.drafts?.[uid] || {};
 
   return {
     uid,
     answers: myDraft.answers || {},
     progress: myDraft.progress || 0,
-    updatedAt: myDraft.updatedAt || null
+    updatedAt: myDraft.updatedAt || null,
+    exists: Object.keys(myDraft.answers || {}).length > 0
   };
 };
 

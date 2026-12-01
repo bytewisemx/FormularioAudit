@@ -92,8 +92,17 @@ const AuditMergeModal = ({
 
         // Si ambos evaluaron y coinciden exactamente
         if (scoreA !== null && scoreB !== null && scoreA === scoreB) {
-          const comment = extractComment(ansA) || extractComment(ansB);
-          const evidence = extractEvidence(ansA) || extractEvidence(ansB);
+          const commA = extractComment(ansA).trim();
+          const commB = extractComment(ansB).trim();
+          let comment = '';
+          if (commA && commB && commA !== commB) {
+            comment = `[${auditorA.auditorName || 'Auditor A'}]: ${commA}\n[${auditorB.auditorName || 'Auditor B'}]: ${commB}`;
+          } else {
+            comment = commA || commB || '';
+          }
+          const evA = extractEvidence(ansA).trim();
+          const evB = extractEvidence(ansB).trim();
+          const evidence = (evA && evB && evA !== evB) ? `${evA} | ${evB}` : (evA || evB || '');
           initialMap[key] = {
             score: scoreA,
             evaluacion: scoreA,
@@ -383,7 +392,45 @@ const AuditMergeModal = ({
       );
       if (!confirmPending) return;
     }
-    onConsolidate(consolidatedAnswers, auditorAId, auditorBId);
+
+    const auditorAMeta = {
+      uid: auditorAId,
+      name: auditorA.auditorName || auditorA.name || auditorA.email || 'Auditor A',
+      email: auditorA.email || ''
+    };
+    const auditorBMeta = {
+      uid: auditorBId,
+      name: auditorB.auditorName || auditorB.name || auditorB.email || 'Auditor B',
+      email: auditorB.email || ''
+    };
+
+    // Enriquecer cada respuesta consolidada con las calificaciones y comentarios originales de ambas versiones
+    const enrichedAnswers = { ...consolidatedAnswers };
+    allQuestionsList.forEach((item) => {
+      const base = enrichedAnswers[item.key] || {};
+      enrichedAnswers[item.key] = {
+        ...base,
+        sourceVersions: {
+          auditorA: {
+            ...auditorAMeta,
+            score: item.scoreA,
+            comment: extractComment(item.ansA),
+            evidence: extractEvidence(item.ansA)
+          },
+          auditorB: {
+            ...auditorBMeta,
+            score: item.scoreB,
+            comment: extractComment(item.ansB),
+            evidence: extractEvidence(item.ansB)
+          }
+        }
+      };
+    });
+
+    onConsolidate(enrichedAnswers, auditorAId, auditorBId, {
+      auditorA: auditorAMeta,
+      auditorB: auditorBMeta
+    });
   };
 
   if (!isOpen) return null;
@@ -441,7 +488,7 @@ const AuditMergeModal = ({
                     const ev = evaluations[uid];
                     return (
                       <option key={uid} value={uid}>
-                        {ev.auditorName || 'Auditor'} ({ev.role || 'Evaluador'}) — {Object.keys(ev.answers || {}).length} respuestas
+                        {ev.auditorName || ev.email || 'Evaluador'}{ev.email ? ` (${ev.email})` : ''} — {Object.keys(ev.answers || {}).length} respuestas
                       </option>
                     );
                   })}
@@ -467,7 +514,7 @@ const AuditMergeModal = ({
                     const ev = evaluations[uid];
                     return (
                       <option key={uid} value={uid}>
-                        {ev.auditorName || 'Auditor'} ({ev.role || 'Evaluador'}) — {Object.keys(ev.answers || {}).length} respuestas
+                        {ev.auditorName || ev.email || 'Evaluador'}{ev.email ? ` (${ev.email})` : ''} — {Object.keys(ev.answers || {}).length} respuestas
                       </option>
                     );
                   })}

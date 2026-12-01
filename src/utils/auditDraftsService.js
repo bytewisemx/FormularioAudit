@@ -102,35 +102,95 @@ export const saveUserDraftToFirestore = async (db, auditId, ownerUid, ownerName,
 };
 
 /**
- * Carga todos los borradores de la subcolección audits/{auditId}/drafts
- * Si la subcolección está vacía, migra automáticamente datos existentes de auditorías previas.
+ * Resuelve el mejor nombre legible para mostrar una cuenta de auditor (nunca "Auditor" genérico si existe nombre o correo)
  */
-export const fetchAuditDraftsFromFirestore = async (db, auditId, rawAuditData = null, defaultUid = null) => {
+export const resolveAccountDisplayName = (name, email, fallbackUid = '') => {
+  const cleanName = (name || '').toString().trim();
+  const cleanEmail = (email || '').toString().trim();
+  const genericNames = ['auditor', 'auditor principal', 'co-auditor', 'colega', 'invitado', 'auditor 2'];
+
+  if (cleanName && !genericNames.includes(cleanName.toLowerCase())) {
+    return cleanName;
+  }
+  if (cleanEmail) {
+    return cleanEmail;
+  }
+  if (cleanName) return cleanName;
+  return fallbackUid || 'Otra cuenta';
+};
+
+/**
+ * Deduplica un mapa de borradores por cuenta (correo electrónico o UID),
+ * conservando la entrada más completa cuando existan alias migrados.
+ */
+export const deduplicateDraftsMap = (draftsMap = {}) => {
+  if (!draftsMap || typeof draftsMap !== 'object') return {};
+
+  const byIdentity = new Map();
+  Object.entries(draftsMap).forEach(([docId, draft]) => {
+    if (!draft || typeof draft !== 'object') return;
+    const ownerEmail = cleanText(draft.ownerEmail);
+    const ownerUid = (draft.ownerUid || docId || '').toString().trim();
+    const identityKey = ownerEmail || ownerUid || docId;
+
+    const existing = byIdentity.get(identityKey);
+    const currentAnsCount = Object.keys(draft.answers || {}).length;
+    const existingAnsCount = existing ? Object.keys(existing.draft.answers || {}).length : -1;
+
+    // Preferir el documento con más respuestas o cuyo docId no sea el correo (UID real)
+    const currentIsEmailId = docId.includes('@');
+    const existingIsEmailId = existing ? existing.docId.includes('@') : true;
+
+    if (
+      !existing ||
+      currentAnsCount > existingAnsCount ||
+      (currentAnsCount === existingAnsCount && !currentIsEmailId && existingIsEmailId)
+    ) {
+      byIdentity.set(identityKey, {
+        docId,
+        draft: {
+          ...draft,
+          docId,
+          ownerUid: ownerUid || docId,
+          ownerName: resolveAccountDisplayName(draft.ownerName, draft.ownerEmail, ownerUid || docId),
+          ownerEmail: (draft.ownerEmail || '').trim()
+        }
+      });
+    }
+  });
+
+  const cleanMap = {};
+  byIdentity.forEach(({ docId, draft }) => {
+    cleanMap[docId] = draft;
+  });
+  return cleanMap;
+};
+
+/**
+ * Carga todos los borradores de la subcolección auditorias/{auditId}/drafts
+ * Si la subcolección está vacía, migra automáticamente datos legacy sin apropiarse del trabajo de otro auditor.
+ */
+export const fetchAuditDraftsFromFirestore = async (db, auditId, rawAuditData = null, _defaultUid = null) => {
   if (!db || !auditId) return {};
 
   try {
     const draftsCol = collection(db, "auditorias", auditId, "drafts");
     const snap = await getDocs(draftsCol);
-    const drafts = {};
+    const rawDrafts = {};
 
     snap.forEach(d => {
-      const data = d.data();
-      drafts[d.id] = data;
-      if (data.ownerEmail) {
-        drafts[data.ownerEmail.toLowerCase()] = data;
-      }
-      if (data.ownerUid) {
-        drafts[data.ownerUid] = data;
-      }
+      rawDrafts[d.id] = {
+        ...d.data(),
+        docId: d.id
+      };
     });
 
-    // Si ya existen borradores en la subcolección, retornarlos
-    if (Object.keys(drafts).length > 0) {
-      return drafts;
+    // Si ya existen borradores en la subcolección, retornarlos deduplicados limpiamente
+    if (Object.keys(rawDrafts).length > 0) {
+      return deduplicateDraftsMap(rawDrafts);
     }
 
-    // MIGRACIÓN RETROCOMPATIBLE AUTOMÁTICA:
-    // Si la subcolección está vacía pero el documento padre tiene evaluaciones o respuestas previas
+    // MIGRACIÓN RETROCOMPATIBLE AUTOMÁTICA (solo cuando la subcolección está completamente vacía):
     if (rawAuditData) {
       const data = rawAuditData.data || rawAuditData;
       const evals = data.evaluations || rawAuditData.evaluations || {};
@@ -138,29 +198,31 @@ export const fetchAuditDraftsFromFirestore = async (db, auditId, rawAuditData = 
       if (Object.keys(evals).length > 0) {
         for (const [uid, ev] of Object.entries(evals)) {
           const answers = ev.answers || {};
-          const ownerName = ev.auditorName || ev.name || 'Auditor';
-          const ownerEmail = ev.email || '';
+          if (Object.keys(answers).length === 0) continue;
+          const ownerName = resolveAccountDisplayName(ev.auditorName || ev.name, ev.email, uid);
+          const ownerEmail = (ev.email || '').trim();
           const totalQ = Object.keys(answers).length;
           const draftDoc = buildDraftDoc(uid, ownerName, ownerEmail, answers, totalQ);
           try {
             await setDoc(doc(db, "auditorias", auditId, "drafts", uid), draftDoc, { merge: true });
-            drafts[uid] = draftDoc;
+            rawDrafts[uid] = { ...draftDoc, docId: uid };
           } catch (e) { }
         }
       } else if (data.responses && Object.keys(data.responses).length > 0) {
-        const uid = defaultUid || 'auditor_main';
-        const ownerName = data.actor?.nombreAuditor || 'Auditor Principal';
-        const ownerEmail = data.actor?.email || '';
+        // Nunca asignar respuestas legacy del creador al UID de un usuario distinto que solo está abriendo la auditoría
+        const creatorUid = rawAuditData.createdByUid || data.actor?.uid || 'auditor_creator';
+        const creatorEmail = (rawAuditData.createdByEmail || data.actor?.email || '').trim();
+        const ownerName = resolveAccountDisplayName(data.actor?.nombreAuditor, creatorEmail, 'Creador');
         const totalQ = Object.keys(data.responses).length;
-        const draftDoc = buildDraftDoc(uid, ownerName, ownerEmail, data.responses, totalQ);
+        const draftDoc = buildDraftDoc(creatorUid, ownerName, creatorEmail, data.responses, totalQ);
         try {
-          await setDoc(doc(db, "auditorias", auditId, "drafts", uid), draftDoc, { merge: true });
-          drafts[uid] = draftDoc;
+          await setDoc(doc(db, "auditorias", auditId, "drafts", creatorUid), draftDoc, { merge: true });
+          rawDrafts[creatorUid] = { ...draftDoc, docId: creatorUid };
         } catch (e) { }
       }
     }
 
-    return drafts;
+    return deduplicateDraftsMap(rawDrafts);
   } catch (err) {
     console.error("Error consultando subcolección de borradores:", err);
     return {};
@@ -168,26 +230,33 @@ export const fetchAuditDraftsFromFirestore = async (db, auditId, rawAuditData = 
 };
 
 /**
- * Encuentra de forma infalible el borrador propio del usuario actual en un mapa de borradores
+ * Encuentra el borrador EXCLUSIVO del usuario actual (nunca retorna el borrador de otra cuenta)
  */
 export const findUserDraft = (draftsMap = {}, currentUid = '', currentEmail = '', currentName = '') => {
   if (!draftsMap || typeof draftsMap !== 'object') return null;
 
   // 1. Coincidencia directa por currentUid
-  if (currentUid && draftsMap[currentUid]) return draftsMap[currentUid];
-
-  // 2. Coincidencia directa por email
-  if (currentEmail) {
-    const cleanMail = cleanText(currentEmail);
-    if (draftsMap[cleanMail]) return draftsMap[cleanMail];
-    for (const d of Object.values(draftsMap)) {
-      if (d && cleanText(d.ownerEmail) === cleanMail) return d;
+  if (currentUid && draftsMap[currentUid]) {
+    const candidate = draftsMap[currentUid];
+    // Verificar que el correo no pertenezca a otra cuenta
+    if (!candidate.ownerEmail || !currentEmail || cleanText(candidate.ownerEmail) === cleanText(currentEmail)) {
+      return candidate;
     }
   }
 
-  // 3. Coincidencia mediante isSameAuditor
-  for (const d of Object.values(draftsMap)) {
-    if (d && isSameAuditor({ uid: d.ownerUid, email: d.ownerEmail, name: d.ownerName }, currentUid, currentEmail, currentName)) {
+  // 2. Coincidencia estricta por email exacto
+  if (currentEmail) {
+    const cleanMail = cleanText(currentEmail);
+    for (const d of Object.values(draftsMap)) {
+      if (d && d.ownerEmail && cleanText(d.ownerEmail) === cleanMail) {
+        return d;
+      }
+    }
+  }
+
+  // 3. Coincidencia estricta vía isSameAuditor (respetando aislamiento por email/UID)
+  for (const [docId, d] of Object.entries(draftsMap)) {
+    if (d && isSameAuditor({ uid: d.ownerUid || docId, email: d.ownerEmail, name: d.ownerName }, currentUid, currentEmail, currentName)) {
       return d;
     }
   }
@@ -196,94 +265,139 @@ export const findUserDraft = (draftsMap = {}, currentUid = '', currentEmail = ''
 };
 
 /**
- * Identifica con total precisión al compañero en una auditoría, evitando cualquier auto-referencia
+ * Devuelve TODOS los borradores/cuentas de otros auditores (excluyendo al usuario actual),
+ * siempre con su nombre real o cuenta de correo, nunca "Auditor" genérico.
  */
-export const findColleagueInAudit = (audit, draftsMap = {}, currentUid = '', currentEmail = '', currentName = '') => {
-  if (!audit) return null;
+export const findAllColleagueDrafts = (audit, draftsMap = {}, currentUid = '', currentEmail = '', currentName = '') => {
+  if (!audit) return [];
 
-  // 1. Revisar borradores en la subcolección (draftsMap)
-  const draftEntries = Object.entries(draftsMap || {});
-  for (const [uid, draft] of draftEntries) {
-    const isMe = isSameAuditor({ uid, email: draft.ownerEmail, name: draft.ownerName }, currentUid, currentEmail, currentName);
-    if (!isMe) {
-      return {
-        uid,
-        name: draft.ownerName || 'Co-Auditor',
-        auditorName: draft.ownerName || 'Co-Auditor',
-        email: draft.ownerEmail || '',
-        role: 'Co-Auditor',
-        answers: draft.answers || {},
-        answeredCount: draft.answeredCount || 0,
-        totalQuestions: draft.totalQuestions || 0,
-        progress: draft.progress || 0,
-        updatedAt: draft.updatedAt || null,
-        hasDraft: true
-      };
-    }
-  }
+  const results = [];
+  const seenKeys = new Set();
 
-  // 2. Revisar draftsSummary del documento padre
-  const summaryEntries = Object.entries(audit.draftsSummary || {});
-  for (const [uid, summary] of summaryEntries) {
-    const isMe = isSameAuditor({ uid, email: summary.ownerEmail, name: summary.ownerName }, currentUid, currentEmail, currentName);
-    if (!isMe) {
-      return {
-        uid,
-        name: summary.ownerName || 'Co-Auditor',
-        auditorName: summary.ownerName || 'Co-Auditor',
-        email: summary.ownerEmail || '',
-        role: 'Co-Auditor',
-        answers: {},
-        answeredCount: summary.answeredCount || 0,
-        totalQuestions: summary.totalQuestions || 0,
-        progress: summary.progress || 0,
-        updatedAt: summary.updatedAt || null,
-        hasDraft: true
-      };
-    }
-  }
+  const registerColleague = (entry) => {
+    const isMe = isSameAuditor(
+      { uid: entry.uid, email: entry.email, name: entry.name },
+      currentUid,
+      currentEmail,
+      currentName
+    );
+    if (isMe) return;
 
-  // 3. Revisar lista de participantes predefinida en audit.auditors
+    const dedupeKey = cleanText(entry.email) || (entry.uid || '').toString().trim();
+    if (!dedupeKey || seenKeys.has(dedupeKey)) return;
+    seenKeys.add(dedupeKey);
+
+    const displayName = resolveAccountDisplayName(entry.name, entry.email, entry.uid);
+    results.push({
+      ...entry,
+      name: displayName,
+      auditorName: displayName,
+      email: (entry.email || '').trim()
+    });
+  };
+
+  // 1. Prioridad máxima: documentos reales en la subcolección drafts
+  const cleanDrafts = deduplicateDraftsMap(draftsMap);
+  Object.entries(cleanDrafts).forEach(([docId, draft]) => {
+    const ansCount = draft.answeredCount !== undefined ? draft.answeredCount : Object.keys(draft.answers || {}).length;
+    registerColleague({
+      uid: docId,
+      ownerUid: draft.ownerUid || docId,
+      name: draft.ownerName || '',
+      email: draft.ownerEmail || '',
+      role: 'Auditor',
+      answers: draft.answers || {},
+      answeredCount: ansCount,
+      totalQuestions: draft.totalQuestions || 0,
+      progress: draft.progress || 0,
+      updatedAt: draft.updatedAt || null,
+      hasDraft: true
+    });
+  });
+
+  // 2. Respaldo rápido (antes de terminar de leer subcolección): draftsSummary del documento padre
+  Object.entries(audit.draftsSummary || {}).forEach(([uid, summary]) => {
+    if (!summary) return;
+    registerColleague({
+      uid,
+      ownerUid: summary.ownerUid || uid,
+      name: summary.ownerName || '',
+      email: summary.ownerEmail || '',
+      role: 'Auditor',
+      answers: {},
+      answeredCount: summary.answeredCount || 0,
+      totalQuestions: summary.totalQuestions || 0,
+      progress: summary.progress || 0,
+      updatedAt: summary.updatedAt || null,
+      hasDraft: true
+    });
+  });
+
+  // 3. Participantes predefinidos en audit.auditors (si aún no han empezado su borrador)
   const auditors = Array.isArray(audit.auditors) ? audit.auditors : (audit.data?.auditors || []);
-  if (auditors.length > 0) {
-    const colAud = auditors.find(aud => !isSameAuditor(aud, currentUid, currentEmail, currentName));
-    if (colAud) {
-      return {
-        uid: colAud.uid || 'colleague_uid',
-        name: colAud.name || 'Co-Auditor',
-        auditorName: colAud.name || 'Co-Auditor',
-        email: colAud.email || '',
-        role: colAud.role || 'Co-Auditor',
-        answers: {},
-        answeredCount: 0,
-        totalQuestions: 0,
-        progress: 0,
-        updatedAt: null,
-        hasDraft: false
-      };
-    }
-  }
-
-  // 4. Si la auditoría tiene modo colaborativo pero no está en auditors, verificar campo actor compuesto
-  const ownerName = (audit.data?.actor?.nombreAuditor || audit.actor?.nombreAuditor || '').trim();
-  if (ownerName.toLowerCase().includes(' y ') || ownerName.toLowerCase().includes(' & ')) {
-    const parts = ownerName.split(/\s+[yY&]\s+/);
-    const isMeFirst = isSameAuditor({ name: parts[0] }, currentUid, currentEmail, currentName);
-    const colName = isMeFirst ? parts[1].trim() : parts[0].trim();
-    return {
-      uid: isMeFirst ? 'auditor_2' : 'auditor_1',
-      name: colName,
-      auditorName: colName,
-      email: '',
-      role: 'Co-Auditor',
+  auditors.forEach(aud => {
+    if (!aud) return;
+    registerColleague({
+      uid: aud.uid || aud.email || aud.name,
+      ownerUid: aud.uid || '',
+      name: aud.name || '',
+      email: aud.email || '',
+      role: aud.role || 'Co-Auditor',
       answers: {},
       answeredCount: 0,
       totalQuestions: 0,
       progress: 0,
       updatedAt: null,
       hasDraft: false
-    };
+    });
+  });
+
+  // 4. Si aún no hay nada pero la auditoría legacy tenía data.actor de otra persona
+  if (results.length === 0) {
+    const actorName = (audit.data?.actor?.nombreAuditor || audit.actor?.nombreAuditor || '').trim();
+    const actorEmail = (audit.createdByEmail || audit.data?.actor?.email || '').trim();
+    if (actorName || actorEmail) {
+      if (actorName.toLowerCase().includes(' y ') || actorName.toLowerCase().includes(' & ')) {
+        const parts = actorName.split(/\s+[yY&]\s+/);
+        parts.forEach((p, i) => {
+          registerColleague({
+            uid: `auditor_${i + 1}`,
+            name: p.trim(),
+            email: '',
+            role: 'Co-Auditor',
+            answers: {},
+            answeredCount: 0,
+            totalQuestions: 0,
+            progress: 0,
+            updatedAt: null,
+            hasDraft: false
+          });
+        });
+      } else {
+        const hasLegacyResp = Object.keys(audit.data?.responses || audit.responses || {}).length > 0;
+        registerColleague({
+          uid: audit.createdByUid || 'auditor_creator',
+          name: actorName,
+          email: actorEmail,
+          role: 'Creador',
+          answers: audit.data?.responses || audit.responses || {},
+          answeredCount: Object.keys(audit.data?.responses || audit.responses || {}).length,
+          totalQuestions: 0,
+          progress: hasLegacyResp ? 100 : 0,
+          updatedAt: audit.lastModified || null,
+          hasDraft: hasLegacyResp
+        });
+      }
+    }
   }
 
-  return null;
+  return results;
+};
+
+/**
+ * Identifica al colega principal en una auditoría (compatibilidad retroactiva)
+ */
+export const findColleagueInAudit = (audit, draftsMap = {}, currentUid = '', currentEmail = '', currentName = '') => {
+  const all = findAllColleagueDrafts(audit, draftsMap, currentUid, currentEmail, currentName);
+  return all.length > 0 ? all[0] : null;
 };

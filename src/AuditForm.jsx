@@ -26,7 +26,10 @@ import {
   fetchAuditDraftsFromFirestore,
   buildDraftDoc,
   findColleagueInAudit,
-  findUserDraft
+  findAllColleagueDrafts,
+  findUserDraft,
+  deduplicateDraftsMap,
+  resolveAccountDisplayName
 } from "./utils/auditDraftsService";
 
 import { saveAs } from "file-saver";
@@ -570,7 +573,9 @@ const AuditForm = () => {
 
   const handleProceedLoad = async (audit, readOnlyMode = false, targetView = 'my_draft', autoOpenMerge = false) => {
     setGlobalLoadingMessage('Cargando auditoría...');
-    setIsReadOnly(readOnlyMode);
+    // Ver el borrador de otra cuenta o la Versión Oficial es SIEMPRE solo lectura
+    const effectiveReadOnly = readOnlyMode || targetView !== 'my_draft';
+    setIsReadOnly(effectiveReadOnly);
     setCurrentAuditId(audit.id);
 
     // Normalizar estructura completa canónica (modo, auditores, drafts, officialVersion)
@@ -584,63 +589,77 @@ const AuditForm = () => {
     setDrafts(norm.drafts || {});
     setOfficialVersion(norm.officialVersion || { isPublished: false, mergedAt: null, mergedBy: null, answers: {} });
 
-    let evals = data.evaluations || audit.evaluations || {};
-    const finalA = data.finalAudit || audit.finalAudit || { status: norm.officialVersion?.isPublished ? 'consolidated' : 'draft', answers: norm.officialVersion?.answers || {} };
-    let initialResponses = data.responses || audit.responses || {};
-
-    setEvaluations(norm.drafts ? { ...norm.drafts } : evals);
+    const finalA = data.finalAudit || audit.finalAudit || {
+      status: norm.officialVersion?.isPublished ? 'consolidated' : 'draft',
+      answers: norm.officialVersion?.answers || {}
+    };
     setFinalAudit(finalA);
 
-    // Cargar borradores frescos desde la subcolección de Firestore de forma aislada
+    // Cargar borradores frescos desde la subcolección de Firestore de forma aislada por cuenta
     let fetchedDrafts = {};
     if (db && audit.id) {
       try {
         fetchedDrafts = await fetchAuditDraftsFromFirestore(db, audit.id, audit, currentAuditorUid);
-        if (fetchedDrafts && Object.keys(fetchedDrafts).length > 0) {
-          setAuditDraftsCache(prev => ({ ...prev, [audit.id]: fetchedDrafts }));
-        }
+        setAuditDraftsCache(prev => ({ ...prev, [audit.id]: fetchedDrafts }));
       } catch (err) {
         console.warn("No se pudieron cargar borradores desde subcolección:", err);
       }
     }
 
-    // Ajustar vista activa y respuestas correspondientes según la versión seleccionada
+    // Construir mapa limpio de evaluaciones desde los borradores reales de la subcolección
+    const cleanEvals = {};
+    Object.entries(fetchedDrafts || {}).forEach(([docId, d]) => {
+      if (!d) return;
+      const uidKey = d.ownerUid || docId;
+      cleanEvals[docId] = {
+        uid: uidKey,
+        docId,
+        auditorName: resolveAccountDisplayName(d.ownerName, d.ownerEmail, uidKey),
+        name: resolveAccountDisplayName(d.ownerName, d.ownerEmail, uidKey),
+        email: d.ownerEmail || '',
+        answers: d.answers || {},
+        answeredCount: d.answeredCount || Object.keys(d.answers || {}).length,
+        progress: d.progress || 0,
+        updatedAt: d.updatedAt || null
+      };
+    });
+    setEvaluations(cleanEvals);
+
+    // Ajustar vista activa y respuestas correspondientes con aislamiento ESTRICTO por cuenta
     setActiveEvaluationView(targetView);
     if (targetView === 'official') {
       const offAns = (norm.officialVersion?.answers && Object.keys(norm.officialVersion.answers).length > 0)
         ? norm.officialVersion.answers
-        : (finalA.answers && Object.keys(finalA.answers).length > 0 ? finalA.answers : initialResponses);
+        : (finalA.answers && Object.keys(finalA.answers).length > 0 ? finalA.answers : {});
       setResponses(offAns);
     } else if (targetView !== 'my_draft') {
-      // Vista borrador de colega desde la subcolección aislada (Modo Solo Lectura)
-      const colEntry = findColleagueInAudit(audit, fetchedDrafts, currentAuditorUid, user?.email, currentAuditorName);
-      const colAnswers = fetchedDrafts[targetView]?.answers
-        || colEntry?.answers
-        || auditDraftsCache[audit.id]?.[targetView]?.answers;
-      if (colAnswers && Object.keys(colAnswers).length > 0) {
-        setResponses(colAnswers);
+      // Vista borrador de otra cuenta (Modo Solo Lectura estricto)
+      const directDraft = fetchedDrafts[targetView]
+        || Object.values(fetchedDrafts).find(d => d && (d.ownerUid === targetView || d.docId === targetView));
+      if (directDraft) {
+        setResponses(directDraft.answers || {});
       } else {
-        const colDraft = norm.drafts?.[targetView]?.answers || evals[targetView]?.answers;
-        if (colDraft && Object.keys(colDraft).length > 0) {
-          setResponses(colDraft);
-        } else {
-          const col = getColleagueFromAuditUtil(norm, currentAuditorUid, user?.email, currentAuditorName);
-          setResponses(col?.answers || {});
-        }
+        const allColleagues = findAllColleagueDrafts(audit, fetchedDrafts, currentAuditorUid, user?.email, currentAuditorName);
+        const matchCol = allColleagues.find(c => c.uid === targetView || c.ownerUid === targetView) || allColleagues[0];
+        setResponses(matchCol?.answers || {});
       }
     } else {
-      // "my_draft": buscar el borrador propio estrictamente aislado en la subcolección
-      const myDraft = findUserDraft(fetchedDrafts, currentAuditorUid, user?.email, currentAuditorName)
-        || findUserDraft(auditDraftsCache[audit.id], currentAuditorUid, user?.email, currentAuditorName);
-      if (myDraft?.answers && Object.keys(myDraft.answers).length > 0) {
-        setResponses(myDraft.answers);
+      // "my_draft": cargar EXCLUSIVAMENTE el borrador de la cuenta autenticada actual.
+      // Si esta cuenta aún no tiene borrador, iniciar EN BLANCO ({}) para no mezclar ni copiar respuestas ajenas.
+      const myDraft = findUserDraft(fetchedDrafts, currentAuditorUid, user?.email, currentAuditorName);
+      if (myDraft) {
+        setResponses(myDraft.answers || {});
       } else {
-        const myDraftInfo = getMyDraftFromAudit(norm, currentAuditorUid, user?.email, currentAuditorName);
-        if (myDraftInfo.answers && Object.keys(myDraftInfo.answers).length > 0) {
-          setResponses(myDraftInfo.answers);
-        } else {
-          setResponses(initialResponses);
-        }
+        // Solo usar respuestas legacy si NO existe ningún borrador en subcolección y el creador coincide con la cuenta actual
+        const hasAnyDraftInSub = Object.keys(fetchedDrafts || {}).length > 0;
+        const legacyResponses = data.responses || audit.responses || {};
+        const creatorObj = {
+          uid: audit.createdByUid || data.actor?.uid || '',
+          email: audit.createdByEmail || data.actor?.email || '',
+          name: data.actor?.nombreAuditor || audit.actor?.nombreAuditor || ''
+        };
+        const isCreatorMe = !hasAnyDraftInSub && isSameAuditor(creatorObj, currentAuditorUid, user?.email, currentAuditorName);
+        setResponses(isCreatorMe ? legacyResponses : {});
       }
     }
 
@@ -1217,25 +1236,48 @@ const AuditForm = () => {
       console.warn("Error en suscripción en vivo del documento padre:", error);
     });
 
-    // 2. Suscripción en vivo al borrador del colega si estamos en Modo Lectura de ese colega
-    let unsubscribeColleague = null;
-    if (isReadOnly && activeEvaluationView && activeEvaluationView !== 'my_draft' && activeEvaluationView !== 'official') {
-      const colDraftRef = doc(db, "auditorias", currentAuditId, "drafts", activeEvaluationView);
-      unsubscribeColleague = onSnapshot(colDraftRef, (draftSnap) => {
-        if (draftSnap.exists()) {
-          const colData = draftSnap.data();
-          if (colData.answers) {
-            setResponses(colData.answers);
-          }
-        }
-      }, (err) => {
-        console.warn("Error en suscripción en vivo a borrador de colega:", err);
+    // 2. Suscripción en vivo a toda la subcolección drafts/{userId} para métricas paralelas y vista de colega
+    const draftsColRef = collection(db, "auditorias", currentAuditId, "drafts");
+    const unsubscribeDrafts = onSnapshot(draftsColRef, (snap) => {
+      const rawMap = {};
+      snap.forEach((d) => {
+        rawMap[d.id] = { ...d.data(), docId: d.id };
       });
-    }
+      const cleanDrafts = deduplicateDraftsMap(rawMap);
+      setAuditDraftsCache((prev) => ({ ...prev, [currentAuditId]: cleanDrafts }));
+
+      const liveEvals = {};
+      Object.entries(cleanDrafts).forEach(([docId, d]) => {
+        const uidKey = d.ownerUid || docId;
+        liveEvals[docId] = {
+          uid: uidKey,
+          docId,
+          auditorName: resolveAccountDisplayName(d.ownerName, d.ownerEmail, uidKey),
+          name: resolveAccountDisplayName(d.ownerName, d.ownerEmail, uidKey),
+          email: d.ownerEmail || '',
+          answers: d.answers || {},
+          answeredCount: d.answeredCount || Object.keys(d.answers || {}).length,
+          progress: d.progress || 0,
+          updatedAt: d.updatedAt || null
+        };
+      });
+      setEvaluations(liveEvals);
+
+      // Si el usuario está en Modo Solo Lectura viendo el borrador de otra cuenta, sincronizar sus respuestas en vivo
+      if (isReadOnly && activeEvaluationView && activeEvaluationView !== 'my_draft' && activeEvaluationView !== 'official') {
+        const targetDraft = cleanDrafts[activeEvaluationView]
+          || Object.values(cleanDrafts).find(d => d && (d.ownerUid === activeEvaluationView || d.docId === activeEvaluationView));
+        if (targetDraft) {
+          setResponses(targetDraft.answers || {});
+        }
+      }
+    }, (err) => {
+      console.warn("Error en suscripción en vivo a subcolección drafts:", err);
+    });
 
     return () => {
       unsubscribeParent();
-      if (unsubscribeColleague) unsubscribeColleague();
+      unsubscribeDrafts();
     };
   }, [step, currentAuditId, isReadOnly, activeEvaluationView]);
 
@@ -2072,20 +2114,29 @@ Aporta valor concreto, análisis certero y profesionalismo técnico.]`;
     });
   };
 
-  // Alternar vista de evaluación entre Mi Borrador, Borrador de colega o Versión Oficial
+  // Alternar vista de evaluación entre Mi Borrador, Borrador de otra cuenta (solo lectura) o Versión Oficial (Merge)
   const handleChangeEvaluationView = (viewKey) => {
     setActiveEvaluationView(viewKey);
     if (viewKey === 'my_draft') {
-      const myAnswers = evaluations[currentAuditorUid]?.answers;
-      if (myAnswers && Object.keys(myAnswers).length > 0) {
-        setResponses(myAnswers);
+      const myEntry = Object.values(evaluations || {}).find(ev =>
+        isSameAuditor({ uid: ev.uid || ev.docId, email: ev.email, name: ev.auditorName }, currentAuditorUid, user?.email, currentAuditorName)
+      );
+      setResponses(myEntry?.answers || {});
+      if (!isGuestMode) {
+        setIsReadOnly(false);
       }
     } else if (viewKey === 'official') {
-      setResponses(finalAudit.answers || {});
+      setIsReadOnly(true);
+      const offAnswers = (officialVersion?.answers && Object.keys(officialVersion.answers).length > 0)
+        ? officialVersion.answers
+        : (finalAudit?.answers || {});
+      setResponses(offAnswers);
     } else {
-      // Borrador de un colega
-      const otherAnswers = evaluations[viewKey]?.answers || {};
-      setResponses(otherAnswers);
+      // Borrador de otra cuenta: estrictamente solo lectura
+      setIsReadOnly(true);
+      const otherEntry = evaluations[viewKey]
+        || Object.values(evaluations || {}).find(ev => ev && (ev.uid === viewKey || ev.docId === viewKey));
+      setResponses(otherEntry?.answers || {});
     }
   };
 
@@ -2120,23 +2171,26 @@ Aporta valor concreto, análisis certero y profesionalismo técnico.]`;
     }
   }, [showMergeModal, currentAuditId, db, currentAuditorUid, savedAudits]);
 
-  // Consolidar respuestas y generar Versión Oficial de Auditoría
-  const handleConsolidate = async (consolidatedAnswers, auditorAId, auditorBId) => {
+  // Consolidar respuestas y generar Versión Oficial de Auditoría (Merge)
+  const handleConsolidate = async (consolidatedAnswers, auditorAId, auditorBId, auditorsMeta = null) => {
+    const nowIso = new Date().toISOString();
     const updatedFinalAudit = {
       status: 'consolidated',
-      consolidatedAt: new Date().toISOString(),
+      consolidatedAt: nowIso,
       consolidatedBy: currentAuditorName,
       auditorAId,
       auditorBId,
+      auditorsMeta,
       answers: consolidatedAnswers
     };
 
     const updatedOfficial = {
       isPublished: true,
-      mergedAt: new Date().toISOString(),
+      mergedAt: nowIso,
       mergedBy: currentAuditorName,
       auditorAId,
       auditorBId,
+      auditorsMeta,
       answers: consolidatedAnswers
     };
 
@@ -2147,12 +2201,26 @@ Aporta valor concreto, análisis certero y profesionalismo técnico.]`;
     setIsReadOnly(true);
     setShowMergeModal(false);
 
+    // Actualizar inmediatamente la lista de auditorías local para activar "Versión Oficial (Merge)" en el menú Abrir
+    setSavedAudits(prev => prev.map(a => {
+      if (a.id !== currentAuditId) return a;
+      return {
+        ...a,
+        lastModified: nowIso,
+        officialVersion: updatedOfficial,
+        data: {
+          ...(a.data || {}),
+          finalAudit: updatedFinalAudit
+        }
+      };
+    }));
+
     // Guardar Versión Oficial en el documento padre
     if (db && currentAuditId) {
       try {
         const parentRef = doc(db, "auditorias", currentAuditId);
         await updateDoc(parentRef, {
-          lastModified: new Date().toISOString(),
+          lastModified: nowIso,
           officialVersion: updatedOfficial,
           "data.finalAudit": updatedFinalAudit
         });
@@ -3102,7 +3170,7 @@ Aporta valor concreto, análisis certero y profesionalismo técnico.]`;
                                       className="fixed w-52 sm:w-56 bg-white rounded-xl shadow-xl border border-slate-100 py-1.5 z-50 text-left animate-in fade-in zoom-in-95 duration-100"
                                       onClick={(e) => e.stopPropagation()}
                                     >
-                                      {/* Opción 1: Mi Borrador */}
+                                      {/* Opción 1: Mi Borrador (Editable, exclusivo de mi cuenta) */}
                                       <button
                                         type="button"
                                         onClick={() => {
@@ -3111,50 +3179,72 @@ Aporta valor concreto, análisis certero y profesionalismo técnico.]`;
                                         }}
                                         className="w-full flex items-center justify-between px-3.5 py-2 text-xs text-slate-700 hover:bg-slate-50 hover:text-blue-600 transition-colors cursor-pointer group"
                                       >
-                                        <div className="flex items-center gap-2.5">
-                                          <Edit3 size={15} className="text-slate-400 group-hover:text-blue-600 transition-colors" />
-                                          <span className="font-medium">Mi Borrador</span>
+                                        <div className="flex items-center gap-2.5 min-w-0">
+                                          <Edit3 size={15} className="text-slate-400 group-hover:text-blue-600 transition-colors shrink-0" />
+                                          <div className="min-w-0 text-left">
+                                            <span className="font-medium block truncate">Mi Borrador</span>
+                                            {user?.email && (
+                                              <span className="text-[10px] text-slate-400 block truncate">{user.email}</span>
+                                            )}
+                                          </div>
                                         </div>
-                                        <span className="text-[10px] font-semibold text-blue-600 bg-blue-50 px-1.5 py-0.5 rounded">Editar</span>
+                                        <span className="text-[10px] font-semibold text-blue-600 bg-blue-50 px-1.5 py-0.5 rounded shrink-0">Editar</span>
                                       </button>
 
-                                      {/* Opción 2: Borrador Colega (Cargado desde Subcolección Aislada o Participantes) */}
+                                      {/* Opción 2: Borradores de otras cuentas (Solo Lectura, con nombre y correo real) */}
                                       {(() => {
                                         const cachedDrafts = auditDraftsCache[audit.id] || {};
-                                        const colleagueEntry = findColleagueInAudit(audit, cachedDrafts, currentAuditorUid, user?.email, currentAuditorName) || getColleagueFromAudit(audit);
-                                        const hasColleague = !!colleagueEntry;
-                                        const colName = colleagueEntry ? (colleagueEntry.name || colleagueEntry.auditorName || 'Colega') : 'Colega';
-                                        const colUid = colleagueEntry ? colleagueEntry.uid : null;
-                                        const hasDraft = colleagueEntry ? (colleagueEntry.hasDraft || (colleagueEntry.answeredCount > 0)) : false;
+                                        const colleagues = findAllColleagueDrafts(audit, cachedDrafts, currentAuditorUid, user?.email, currentAuditorName);
 
-                                        return (
-                                          <button
-                                            type="button"
-                                            disabled={!hasColleague}
-                                            onClick={() => {
-                                              if (!hasColleague) return;
-                                              setOpenDropdownAuditId(null);
-                                              handleOpenAuditWithOptions(audit, 'colleague', colUid);
-                                            }}
-                                            className={`w-full flex items-center justify-between px-3.5 py-2 text-xs text-slate-700 transition-colors ${hasColleague ? 'hover:bg-slate-50 hover:text-blue-600 cursor-pointer group' : 'opacity-40 cursor-not-allowed'
-                                              }`}
-                                          >
-                                            <div className="flex items-center gap-2.5 min-w-0">
-                                              <Eye size={15} className="text-slate-400 group-hover:text-blue-600 transition-colors shrink-0" />
-                                              <span className="truncate" title={hasColleague ? `Borrador de ${colName}` : 'Borrador Colega'}>
-                                                {hasColleague ? `Borrador ${colName.split(' ')[0]}` : 'Borrador Colega'}
-                                              </span>
+                                        if (colleagues.length === 0) {
+                                          return (
+                                            <div className="w-full flex items-center justify-between px-3.5 py-2 text-xs text-slate-400 opacity-60 cursor-not-allowed">
+                                              <div className="flex items-center gap-2.5 min-w-0">
+                                                <Eye size={15} className="text-slate-300 shrink-0" />
+                                                <span className="truncate">Sin otro evaluador aún</span>
+                                              </div>
+                                              <span className="text-[10px] shrink-0">Lectura</span>
                                             </div>
-                                            <span className="text-[10px] text-slate-400 shrink-0">
-                                              {hasColleague ? (hasDraft ? `${colleagueEntry.progress || 0}%` : 'Lectura') : 'N/A'}
-                                            </span>
-                                          </button>
-                                        );
+                                          );
+                                        }
+
+                                        return colleagues.map((colEntry) => {
+                                          const colDisplay = colEntry.name || colEntry.email || 'Otra cuenta';
+                                          const colEmail = colEntry.email && colEntry.email !== colDisplay ? colEntry.email : '';
+                                          const colUid = colEntry.uid;
+                                          const hasDraft = colEntry.hasDraft || (colEntry.answeredCount > 0);
+
+                                          return (
+                                            <button
+                                              key={`${audit.id}-col-${colUid}`}
+                                              type="button"
+                                              onClick={() => {
+                                                setOpenDropdownAuditId(null);
+                                                handleOpenAuditWithOptions(audit, 'colleague', colUid);
+                                              }}
+                                              className="w-full flex items-center justify-between gap-2 px-3.5 py-2 text-xs text-slate-700 hover:bg-slate-50 hover:text-blue-600 transition-colors cursor-pointer group"
+                                              title={`Ver borrador de ${colDisplay}${colEmail ? ` (${colEmail})` : ''} en modo solo lectura`}
+                                            >
+                                              <div className="flex items-center gap-2.5 min-w-0">
+                                                <Eye size={15} className="text-slate-400 group-hover:text-blue-600 transition-colors shrink-0" />
+                                                <div className="min-w-0 text-left">
+                                                  <span className="block truncate font-medium">{colDisplay}</span>
+                                                  {colEmail && (
+                                                    <span className="block truncate text-[10px] text-slate-400">{colEmail}</span>
+                                                  )}
+                                                </div>
+                                              </div>
+                                              <span className="text-[10px] text-slate-500 bg-slate-100 px-1.5 py-0.5 rounded shrink-0 font-medium">
+                                                {hasDraft ? `${colEntry.progress || 0}%` : 'Lectura'}
+                                              </span>
+                                            </button>
+                                          );
+                                        });
                                       })()}
 
                                       <div className="border-t border-slate-100 my-1"></div>
 
-                                      {/* Opción 3: Versión Oficial */}
+                                      {/* Opción 3: Versión Oficial (Merge) */}
                                       {(() => {
                                         const isConsolidated = audit.officialVersion?.isPublished || audit.data?.finalAudit?.status === 'consolidated' || audit.finalAudit?.status === 'consolidated';
 
@@ -3172,11 +3262,11 @@ Aporta valor concreto, análisis certero y profesionalismo técnico.]`;
                                           >
                                             <div className="flex items-center gap-2.5">
                                               <ShieldCheck size={15} className={`transition-colors ${isConsolidated ? 'text-slate-400 group-hover:text-emerald-600' : 'text-slate-300'}`} />
-                                              <span>Versión Oficial</span>
+                                              <span className="font-medium">Versión Oficial (Merge)</span>
                                             </div>
                                             <span className={`text-[10px] px-1.5 py-0.5 rounded font-medium ${isConsolidated ? 'text-emerald-700 bg-emerald-50' : 'text-slate-400'
                                               }`}>
-                                              {isConsolidated ? 'Oficial' : 'Pendiente'}
+                                              {isConsolidated ? 'Ver Merge' : 'Pendiente'}
                                             </span>
                                           </button>
                                         );
@@ -3965,6 +4055,8 @@ Aporta valor concreto, análisis certero y profesionalismo técnico.]`;
                     if (db) {
                       const parentDocData = {
                         id: newId,
+                        createdByUid: currentAuditorUid,
+                        createdByEmail: user?.email || '',
                         companyName: actor.nombreEmpresa.trim(),
                         nombreEmpresa: actor.nombreEmpresa.trim(),
                         mode: creationAuditMode,
@@ -3995,6 +4087,8 @@ Aporta valor concreto, análisis certero y profesionalismo técnico.]`;
                             nombre: actor.nombreAuditor.trim()
                           },
                           actor: {
+                            uid: currentAuditorUid,
+                            email: user?.email || '',
                             nombreEmpresa: actor.nombreEmpresa.trim(),
                             nombreAuditor: actor.nombreAuditor.trim(),
                             rol: actor.rol,
@@ -4094,10 +4188,20 @@ Aporta valor concreto, análisis certero y profesionalismo técnico.]`;
     );
   }
 
-  // Métricas duales para visualización en paralelo entre evaluadores (cálculo directo sin hooks condicionales)
+  // Métricas duales para visualización en paralelo entre cuentas distintas (desde subcolección drafts)
   const calculateDualMetrics = () => {
     const totalQ = getTotalQuestions();
-    const myAnswersMap = evaluations[currentAuditorUid]?.answers || responses || {};
+    const evalEntries = Object.entries(evaluations || {});
+
+    // Mi entrada en evaluations (buscada por identidad estricta de cuenta)
+    const myEvalEntry = evalEntries.find(([docId, ev]) =>
+      isSameAuditor({ uid: ev.uid || docId, email: ev.email, name: ev.auditorName || ev.name }, currentAuditorUid, user?.email, currentAuditorName)
+    );
+    // Si estoy editando mi propio borrador, usar `responses` en vivo; si veo otra vista, usar mi borrador guardado
+    const myAnswersMap = activeEvaluationView === 'my_draft'
+      ? (responses || {})
+      : (myEvalEntry?.[1]?.answers || {});
+
     let myScoreSum = 0;
     let myAnsweredCount = 0;
 
@@ -4115,23 +4219,29 @@ Aporta valor concreto, análisis certero y profesionalismo técnico.]`;
     const myAvg = myAnsweredCount > 0 ? (myScoreSum / myAnsweredCount) : 0;
     const myProgress = totalQ > 0 ? Math.round((myAnsweredCount / totalQ) * 100) : 0;
 
-    // Identificar colega evaluador secundario
-    const otherEntries = Object.entries(evaluations).filter(([uid, ev]) => {
-      if (uid !== currentAuditorUid) return true;
-      const name = ev.auditorName || '';
-      return name && currentAuditorName && name.toLowerCase() !== currentAuditorName.toLowerCase();
-    });
+    // Identificar cuentas distintas a la mía (nunca auto-referencia)
+    const otherEntries = evalEntries.filter(([docId, ev]) =>
+      !isSameAuditor({ uid: ev.uid || docId, email: ev.email, name: ev.auditorName || ev.name }, currentAuditorUid, user?.email, currentAuditorName)
+    );
 
-    const hasColleague = otherEntries.length > 0;
-    const colleagueEntry = hasColleague ? otherEntries[0] : null;
+    // Si estamos viendo específicamente el borrador de un colega, priorizar ese colega en la tarjeta
+    const activeOtherEntry = (activeEvaluationView && activeEvaluationView !== 'my_draft' && activeEvaluationView !== 'official')
+      ? otherEntries.find(([docId, ev]) => docId === activeEvaluationView || ev.uid === activeEvaluationView)
+      : null;
+
+    const colleagueEntry = activeOtherEntry || (otherEntries.length > 0 ? otherEntries[0] : null);
+    const hasColleague = !!colleagueEntry;
     const colleagueUid = colleagueEntry ? colleagueEntry[0] : null;
     const colleagueData = colleagueEntry ? colleagueEntry[1] : null;
-    const colleagueName = colleagueData?.auditorName || (actor.nombreAuditor && actor.nombreAuditor !== currentAuditorName ? actor.nombreAuditor : null);
+    const colleagueName = colleagueData
+      ? resolveAccountDisplayName(colleagueData.auditorName || colleagueData.name, colleagueData.email, colleagueUid)
+      : null;
+    const colleagueEmail = colleagueData?.email || '';
     const colleagueAnswersMap = colleagueData?.answers || {};
 
     let colleagueScoreSum = 0;
     let colleagueAnsweredCount = 0;
-    if (colleagueName) {
+    if (hasColleague) {
       Object.keys(customSections).forEach(sec => {
         (customSections[sec] || []).forEach(q => {
           const k = `${sec}-${q.id}`;
@@ -4151,17 +4261,20 @@ Aporta valor concreto, análisis certero y profesionalismo técnico.]`;
 
     return {
       totalQ,
-      hasColleague: !!colleagueName,
+      hasColleague,
       colleagueUid,
-      colleagueName: colleagueName || 'Auditor 2',
+      colleagueName: colleagueName || 'Otro Evaluador',
+      colleagueEmail,
       my: {
-        name: currentAuditorName || 'Mi Evaluación',
+        name: resolveAccountDisplayName(currentAuditorName, user?.email, 'Mi Evaluación'),
+        email: user?.email || '',
         avg: myAvg,
         answered: myAnsweredCount,
         progress: myProgress
       },
       colleague: {
-        name: colleagueName || 'Auditor 2',
+        name: colleagueName || 'Otro Evaluador',
+        email: colleagueEmail,
         avg: colleagueAvg,
         answered: colleagueAnsweredCount,
         progress: colleagueProgress
@@ -4191,18 +4304,13 @@ Aporta valor concreto, análisis certero y profesionalismo técnico.]`;
         </button>
       )}
       <div className="relative z-10 max-w-6xl mx-auto">
-        {/* Banner de Modo Solo Lectura (Observador) */}
-        {isReadOnly && (
+        {/* Banner de Modo Solo Lectura (Solo para enlaces compartidos/observadores, no duplicado con el banner de versión) */}
+        {isReadOnly && (isGuestMode || activeEvaluationView === 'my_draft') && (
           <div className="mb-6 bg-amber-50 border border-amber-200 rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3 text-amber-900 text-xs md:text-sm shadow-xs animate-in fade-in">
             <div className="flex items-center gap-2.5">
               <Eye size={20} className="text-amber-600 shrink-0" />
               <span>
-                <strong>Modo Solo Lectura (Observador):</strong>{' '}
-                {activeEvaluationView === 'official'
-                  ? 'Estás visualizando la Versión Oficial consolidada de la auditoría. Modo consulta activado.'
-                  : (activeEvaluationView && activeEvaluationView !== 'my_draft'
-                    ? 'Estás visualizando el borrador independiente del compañero en tiempo real. Los cambios no se guardarán.'
-                    : 'Estás viendo los avances de la auditoría en tiempo real. Los cambios no se guardarán en la base de datos.')}
+                <strong>Modo Solo Lectura (Observador):</strong> Estás viendo los avances de la auditoría en tiempo real. Los cambios no se guardarán en la base de datos.
               </span>
             </div>
             <button
@@ -4265,6 +4373,17 @@ Aporta valor concreto, análisis certero y profesionalismo técnico.]`;
                 >
                   <GitMerge size={14} className="text-indigo-600" />
                   <span className="hidden sm:inline">Fusionar</span>
+                </button>
+              )}
+              {/* Botón Ver Versión Merge (Oficial) - Se activa una vez ejecutado el Merge */}
+              {!isGuestMode && (officialVersion?.isPublished || finalAudit?.status === 'consolidated') && activeEvaluationView !== 'official' && (
+                <button
+                  onClick={() => handleChangeEvaluationView('official')}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200/80 rounded-lg transition-colors cursor-pointer shadow-2xs"
+                  title="Ver la Versión Oficial Fusionada con las calificaciones y comentarios de ambas versiones"
+                >
+                  <ShieldCheck size={14} className="text-emerald-600" />
+                  <span className="hidden sm:inline">Ver Versión Merge</span>
                 </button>
               )}
               {/* Botón Compartir - Oculto en enlaces compartidos y modo solo lectura */}
@@ -4423,24 +4542,41 @@ Aporta valor concreto, análisis certero y profesionalismo técnico.]`;
 
         {/* Banner contextual de versión activa */}
         {step === 'form' && activeEvaluationView !== 'my_draft' && (
-          <div className="mb-5 bg-slate-900 text-white rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 shadow-sm animate-in fade-in">
+          <div className={`mb-5 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 shadow-sm animate-in fade-in ${activeEvaluationView === 'official'
+            ? 'bg-emerald-950 text-white border border-emerald-800'
+            : 'bg-slate-900 text-white'
+            }`}>
             <div className="flex items-center gap-2.5 text-xs md:text-sm">
-              <Eye size={18} className="text-blue-400 shrink-0" />
+              {activeEvaluationView === 'official' ? (
+                <ShieldCheck size={18} className="text-emerald-400 shrink-0" />
+              ) : (
+                <Eye size={18} className="text-blue-400 shrink-0" />
+              )}
               <span>
-                Estás visualizando {activeEvaluationView === 'official' ? (
-                  <strong className="text-emerald-400">la Versión Oficial Consolidada</strong>
+                {activeEvaluationView === 'official' ? (
+                  <>
+                    Estás visualizando la <strong className="text-emerald-300">Versión Oficial Consolidada (Merge)</strong> con las calificaciones y comentarios de ambas versiones.
+                  </>
                 ) : (
-                  <>el <strong className="text-blue-300">Borrador de {dualMetrics.colleagueName}</strong></>
-                )} en modo solo lectura. Tus respuestas no se verán alteradas.
+                  <>
+                    Estás viendo el borrador de <strong className="text-blue-300">{dualMetrics.colleagueName}</strong>
+                    {dualMetrics.colleagueEmail && (
+                      <span className="text-slate-300"> ({dualMetrics.colleagueEmail})</span>
+                    )}{' '}
+                    en <strong>modo solo lectura</strong>. No puedes modificar el trabajo de otra cuenta.
+                  </>
+                )}
               </span>
             </div>
-            <button
-              onClick={() => handleChangeEvaluationView('my_draft')}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white font-medium rounded-lg text-xs transition-colors shadow-2xs cursor-pointer"
-            >
-              <RotateCcw size={13} />
-              <span>Volver a Mi Borrador</span>
-            </button>
+            {!isGuestMode && (
+              <button
+                onClick={() => handleChangeEvaluationView('my_draft')}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white font-medium rounded-lg text-xs transition-colors shadow-2xs cursor-pointer"
+              >
+                <Edit3 size={13} />
+                <span>Editar Mi Borrador</span>
+              </button>
+            )}
           </div>
         )}
 
@@ -4463,20 +4599,30 @@ Aporta valor concreto, análisis certero y profesionalismo técnico.]`;
             </div>
 
             <div className="my-3 space-y-2.5">
-              {/* Mi Puntuación */}
-              <div className="flex items-center justify-between p-2.5 rounded-lg bg-blue-50/60 border border-blue-100/70">
-                <div className="flex items-center gap-2">
+              {/* Mi Puntuación (clic para editar mi versión) */}
+              <div
+                onClick={() => !isGuestMode && handleChangeEvaluationView('my_draft')}
+                className={`flex items-center justify-between p-2.5 rounded-lg border transition-colors ${!isGuestMode ? 'cursor-pointer' : ''} ${activeEvaluationView === 'my_draft'
+                  ? 'bg-blue-50/80 border-blue-300 ring-1 ring-blue-200/70'
+                  : 'bg-blue-50/40 border-blue-100/70 hover:bg-blue-50/70'
+                  }`}
+                title="Haz clic para editar Mi Borrador"
+              >
+                <div className="flex items-center gap-2 min-w-0 pr-2">
                   <div className="w-2.5 h-2.5 rounded-full bg-blue-600 shrink-0"></div>
-                  <div>
-                    <div className="text-xs font-semibold text-slate-800 truncate max-w-[120px]" title={dualMetrics.my.name}>
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold text-slate-800 truncate max-w-[140px]" title={dualMetrics.my.name}>
                       {dualMetrics.my.name} (Tú)
                     </div>
+                    {dualMetrics.my.email && (
+                      <div className="text-[10px] text-slate-400 truncate max-w-[140px]">{dualMetrics.my.email}</div>
+                    )}
                     <div className="text-[11px] text-slate-500 font-medium">
                       {dualMetrics.my.answered}/{dualMetrics.totalQ} respondidas
                     </div>
                   </div>
                 </div>
-                <div className="text-right">
+                <div className="text-right shrink-0">
                   <div className="text-base font-bold text-blue-900 tracking-tight">
                     {dualMetrics.my.avg.toFixed(1)} <span className="text-xs font-normal text-slate-500">/ 4.0</span>
                   </div>
@@ -4486,21 +4632,31 @@ Aporta valor concreto, análisis certero y profesionalismo técnico.]`;
                 </div>
               </div>
 
-              {/* Puntuación de Auditor 2 / Colega */}
+              {/* Puntuación de la Otra Cuenta (clic para ver en Solo Lectura) */}
               {dualMetrics.hasColleague ? (
-                <div className="flex items-center justify-between p-2.5 rounded-lg bg-slate-50 border border-slate-200/70">
-                  <div className="flex items-center gap-2">
+                <div
+                  onClick={() => dualMetrics.colleagueUid && handleChangeEvaluationView(dualMetrics.colleagueUid)}
+                  className={`flex items-center justify-between p-2.5 rounded-lg border transition-colors cursor-pointer ${activeEvaluationView === dualMetrics.colleagueUid
+                    ? 'bg-slate-100 border-slate-400 ring-1 ring-slate-300'
+                    : 'bg-slate-50 border-slate-200/70 hover:bg-slate-100/80'
+                    }`}
+                  title={`Haz clic para ver el borrador de ${dualMetrics.colleague.name} en modo solo lectura`}
+                >
+                  <div className="flex items-center gap-2 min-w-0 pr-2">
                     <div className="w-2.5 h-2.5 rounded-full bg-slate-400 shrink-0"></div>
-                    <div>
-                      <div className="text-xs font-semibold text-slate-700 truncate max-w-[120px]" title={dualMetrics.colleague.name}>
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold text-slate-700 truncate max-w-[140px]" title={dualMetrics.colleague.name}>
                         {dualMetrics.colleague.name}
                       </div>
+                      {dualMetrics.colleague.email && (
+                        <div className="text-[10px] text-slate-400 truncate max-w-[140px]">{dualMetrics.colleague.email}</div>
+                      )}
                       <div className="text-[11px] text-slate-500 font-medium">
-                        {dualMetrics.colleague.answered}/{dualMetrics.totalQ} respondidas
+                        {dualMetrics.colleague.answered}/{dualMetrics.totalQ} respondidas • Solo lectura
                       </div>
                     </div>
                   </div>
-                  <div className="text-right">
+                  <div className="text-right shrink-0">
                     <div className="text-base font-bold text-slate-800 tracking-tight">
                       {dualMetrics.colleague.avg.toFixed(1)} <span className="text-xs font-normal text-slate-500">/ 4.0</span>
                     </div>
@@ -5839,6 +5995,73 @@ Aporta valor concreto, análisis certero y profesionalismo técnico.]`;
                                   }`}
                               />
                             </div>
+
+                            {/* Desglose de Versiones Fusionadas (Merge): Calificaciones y Comentarios de Ambas Cuentas */}
+                            {activeEvaluationView === 'official' && (() => {
+                              const sv = response.sourceVersions;
+                              const evalList = Object.entries(evaluations || {});
+                              const aId = officialVersion?.auditorAId || finalAudit?.auditorAId || evalList[0]?.[0];
+                              const bId = officialVersion?.auditorBId || finalAudit?.auditorBId || evalList[1]?.[0];
+                              const evalA = aId ? (evaluations[aId] || Object.values(evaluations).find(e => e.uid === aId)) : null;
+                              const evalB = bId && bId !== aId ? (evaluations[bId] || Object.values(evaluations).find(e => e.uid === bId)) : null;
+
+                              const verA = sv?.auditorA || (evalA ? {
+                                name: evalA.auditorName || evalA.name || evalA.email || 'Auditor 1',
+                                email: evalA.email || '',
+                                score: evalA.answers?.[key]?.evaluacion ?? evalA.answers?.[key]?.score ?? null,
+                                comment: evalA.answers?.[key]?.observaciones || evalA.answers?.[key]?.notes || evalA.answers?.[key]?.comment || '',
+                                evidence: evalA.answers?.[key]?.evidencia || evalA.answers?.[key]?.evidence || ''
+                              } : null);
+
+                              const verB = sv?.auditorB || (evalB ? {
+                                name: evalB.auditorName || evalB.name || evalB.email || 'Auditor 2',
+                                email: evalB.email || '',
+                                score: evalB.answers?.[key]?.evaluacion ?? evalB.answers?.[key]?.score ?? null,
+                                comment: evalB.answers?.[key]?.observaciones || evalB.answers?.[key]?.notes || evalB.answers?.[key]?.comment || '',
+                                evidence: evalB.answers?.[key]?.evidencia || evalB.answers?.[key]?.evidence || ''
+                              } : null);
+
+                              if (!verA && !verB) return null;
+
+                              return (
+                                <div className="mt-4 pt-3.5 border-t border-emerald-200/70">
+                                  <div className="flex items-center gap-1.5 text-xs font-bold text-emerald-900 mb-2.5">
+                                    <GitMerge size={14} className="text-emerald-600" />
+                                    <span>Calificaciones y Comentarios de Ambas Versiones (Merge)</span>
+                                  </div>
+                                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                                    {[
+                                      { label: 'Versión A', data: verA, accent: 'border-blue-200/80 bg-blue-50/40', badge: 'bg-blue-600 text-white' },
+                                      { label: 'Versión B', data: verB, accent: 'border-indigo-200/80 bg-indigo-50/40', badge: 'bg-indigo-600 text-white' }
+                                    ].filter(v => v.data).map((ver, idx) => (
+                                      <div key={`${key}-sv-${idx}`} className={`rounded-xl border p-3 ${ver.accent}`}>
+                                        <div className="flex items-center justify-between gap-2 mb-2">
+                                          <div className="min-w-0">
+                                            <span className="text-xs font-bold text-slate-800 block truncate">
+                                              {ver.data.name || ver.label}
+                                            </span>
+                                            {ver.data.email && (
+                                              <span className="text-[10px] text-slate-500 block truncate">{ver.data.email}</span>
+                                            )}
+                                          </div>
+                                          <span className={`px-2 py-0.5 rounded-md text-xs font-bold shrink-0 ${ver.data.score !== null && ver.data.score !== undefined ? ver.badge : 'bg-slate-200 text-slate-600'}`}>
+                                            {ver.data.score !== null && ver.data.score !== undefined ? `${ver.data.score} / 4` : 'Sin calificar'}
+                                          </span>
+                                        </div>
+                                        <div className="text-xs text-slate-700 bg-white/80 border border-slate-200/60 rounded-lg p-2.5 whitespace-pre-wrap leading-relaxed min-h-[48px]">
+                                          {ver.data.comment ? ver.data.comment : <span className="text-slate-400 italic">Sin comentarios registrados</span>}
+                                        </div>
+                                        {ver.data.evidence && (
+                                          <div className="mt-1.5 text-[11px] text-slate-600 truncate" title={ver.data.evidence}>
+                                            <span className="font-semibold text-slate-700">Evidencia: </span>{ver.data.evidence}
+                                          </div>
+                                        )}
+                                      </div>
+                                    ))}
+                                  </div>
+                                </div>
+                              );
+                            })()}
 
                             {/* Renderizar Subpreguntas/Preguntas Guía Guardadas al final de las observaciones */}
                             {item.subquestions && item.subquestions.length > 0 && (
